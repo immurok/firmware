@@ -92,6 +92,11 @@ static const gattAttrType_t battService = {ATT_BT_UUID_SIZE, battServUUID};
 // Battery level characteristic
 static uint8_t       battLevelProps = GATT_PROP_READ | GATT_PROP_NOTIFY;
 static uint8_t       battLevel = 100;
+// Level last pushed to the host via a BAS notification. Kept separate from
+// battLevel so the silent periodic measurement (Batt_MeasLevelQuiet) can move
+// battLevel without the next host-initiated measurement mistaking the already-
+// cached value for "unchanged" and leaving the host's copy stale. 0xFF = never.
+static uint8_t       battNotifiedLevel = 0xFF;
 static gattCharCfg_t battLevelClientCharCfg[GATT_MAX_NUM_CONN];
 
 // HID Report Reference characteristic descriptor, battery level
@@ -319,15 +324,56 @@ bStatus_t Batt_MeasLevel(void)
     uint8_t level;
 
     level = battMeasure();
+    battLevel = level;
 
-    // Update and notify on any change (supports both discharge and charge)
-    if(level != battLevel)
+    // Notify when the host's copy is out of date (supports both discharge and
+    // charge). Compared against the last *notified* level, not battLevel:
+    // quiet measurements update battLevel without telling the host.
+    if(level != battNotifiedLevel)
     {
-        battLevel = level;
+        battNotifiedLevel = level;
         battNotifyLevel();
     }
 
     return SUCCESS;
+}
+
+/*********************************************************************
+ * @fn          Batt_MeasLevelQuiet
+ *
+ * @brief       Measure the battery level and update the cached value
+ *              WITHOUT notifying the host. For device-initiated
+ *              measurements (the 30 min periodic task): the link stays
+ *              up while the host sleeps, and any notification from a
+ *              HID device wakes it — macOS lit the screen every 30 min
+ *              (2026-12-02). The host catches up on its next
+ *              host/user-initiated measurement via Batt_MeasLevel.
+ *
+ * @return      Success
+ */
+bStatus_t Batt_MeasLevelQuiet(void)
+{
+    battLevel = battMeasure();
+    return SUCCESS;
+}
+
+/*********************************************************************
+ * @fn          Batt_NotifyIfStale
+ *
+ * @brief       Push the cached level to the host if it differs from what
+ *              the host was last told. No ADC measurement. Call when the
+ *              host has just talked to us (so it is awake) to flush levels
+ *              accumulated by Batt_MeasLevelQuiet.
+ *
+ * @return      none
+ */
+void Batt_NotifyIfStale(void)
+{
+    if(battLevel != battNotifiedLevel)
+    {
+        battNotifiedLevel = battLevel;
+        battNotifyLevel();
+    }
 }
 
 /*********************************************************************

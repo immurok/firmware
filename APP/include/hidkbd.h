@@ -21,6 +21,7 @@ extern "C" {
  * INCLUDES
  */
 #include "hardware_pins.h"
+#include "timeout_hold_policy.h"
 
 /*********************************************************************
  * CONSTANTS
@@ -184,6 +185,12 @@ extern uint8_t  s_latency_accepted;
 extern uint8_t  s_post_discovery;
 extern uint8_t  s_post_override_retry_count;
 extern uint8_t  s_post_override_retry_armed;
+
+// 短监督超时期间的「不睡眠」持有（timeout_hold_policy.h）。Defined in hidkbd.c;
+// hiddev.c 的参数回调置位 / 释放，hidkbd.c 在放弃协商和断连时释放。
+// g_sleep_inhibit 定义在 fingerprint.c，是多方共用的引用计数。
+extern timeout_hold_t s_timeout_hold;
+extern volatile uint8_t g_sleep_inhibit;
 
 // Notify the App of the current connection params ([0xF0] frame). Defined in
 // hidkbd.c; called by hiddev.c on every param change.

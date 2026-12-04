@@ -1549,6 +1549,8 @@ static uint16_t hidEmuConnHandle = GAP_CONNHANDLE_INIT;
 
 // Param update retry counter
 uint8_t s_param_update_retries = 0;
+// 短监督超时期间的「不睡眠」持有（timeout_hold_policy.h，extern'd by hiddev.c）
+timeout_hold_t s_timeout_hold;
 // Whether our desired latency has been accepted (extern'd by hiddev.c)
 uint8_t s_latency_accepted = 0;
 // Current supervision timeout in units of 10ms (extern'd by hiddev.c, updated on every param change)
@@ -2095,6 +2097,7 @@ void HidEmu_QcBleOff(void)
 static void param_update_kick(void)
 {
     s_param_update_retries = 0;
+    timeout_hold_reopen(&s_timeout_hold);
     tmos_set_event(hidEmuTaskId, START_PARAM_UPDATE_EVT);
 }
 
@@ -2227,6 +2230,8 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
             if(s_param_update_retries >= max)
             {
                 PRINT("Param update: giving up (%d)\n", s_param_update_retries);
+                // 不再请求就不再为短超时保持清醒（timeout_hold_policy.h）
+                timeout_hold_release(&s_timeout_hold, &g_sleep_inhibit);
                 return (events ^ START_PARAM_UPDATE_EVT);
             }
             s_param_update_retries++;
@@ -5446,6 +5451,7 @@ static void hidEmu_ProcessTMOSMsg(tmos_event_hdr_t *pMsg)
         {
             s_param_update_retries = PARAM_UPDATE_GIVEN_UP;
             tmos_stop_task(hidEmuTaskId, START_PARAM_UPDATE_EVT);
+            timeout_hold_release(&s_timeout_hold, &g_sleep_inhibit);
         }
         return;
     }
@@ -5556,6 +5562,7 @@ static void hidEmuStateCB(gapRole_States_t newState, gapRoleEvent_t *pEvent)
                     PRINT("Param update rejected: %d\n", ev->status);
                     s_param_update_retries = PARAM_UPDATE_GIVEN_UP;
                     tmos_stop_task(hidEmuTaskId, START_PARAM_UPDATE_EVT);
+                    timeout_hold_release(&s_timeout_hold, &g_sleep_inhibit);
                 }
             }
             if(pEvent->gap.opcode == GAP_LINK_ESTABLISHED_EVENT)
@@ -5678,7 +5685,9 @@ static void hidEmuStateCB(gapRole_States_t newState, gapRoleEvent_t *pEvent)
                 s_post_override_retry_armed = 0;
                 s_param_replay_done = 0;
                 tmos_stop_task(s_led_task_id, PARAM_NOTIFY_EVT);
-                extern volatile uint8_t g_sleep_inhibit;
+                // 先放掉短超时那一份并清状态：下面 QC 分支不整体清零，不放就会
+                // 带着这一份进下一条连接。
+                timeout_hold_reset(&s_timeout_hold, &g_sleep_inhibit);
                 // QC 自检持有一个 ref，测试中的断链不能把它清掉。
                 // 1.8.5 前这里直接覆写成 1/0：把 QC 的 +1 和 hiddev 参数协商期间的
                 // BLE-timeout hold（+1）一起抹平，随后协商成功那一路再 -1 就归零，
@@ -6331,6 +6340,9 @@ static void HidEmu_ImmurokCommandCB(uint16_t connHandle, uint8_t *pData, uint8_t
             if(!cached_only && !fp_is_powered()) {
                 Batt_MeasLevel();
             }
+            // 主机刚发来命令 = 主机醒着：把周期静默测量攒下的变化补推给系统
+            //（cached-only 的每小时读取、FP 忙跳过测量时也能同步，不做 ADC）。
+            Batt_NotifyIfStale();
             uint8_t pct = 0;
             Batt_GetParameter(BATT_PARAM_LEVEL, &pct);
             rspBuf[0] = IMMUROK_RSP_OK;

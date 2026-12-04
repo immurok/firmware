@@ -106,18 +106,14 @@ static const uint8_t hidReportMap[] = {
     0x75, 0x08, // Report Size (8)
     0x81, 0x01, // Input: (Constant)
                 //
-                // LED report
-    0x95, 0x05, // Report Count (5)
-    0x75, 0x01, // Report Size (1)
-    0x05, 0x08, // Usage Pg (LEDs)
-    0x19, 0x01, // Usage Min (1)
-    0x29, 0x05, // Usage Max (5)
-    0x91, 0x02, // Output: (Data, Variable, Absolute)
-                //
-                // LED report padding
-    0x95, 0x01, // Report Count (1)
-    0x75, 0x03, // Report Size (3)
-    0x91, 0x01, // Output: (Constant)
+                // (LED output report removed in 1.9.3.) The device has no
+                // lock LEDs, and declaring them makes hosts push LED state to
+                // it: Karabiner-Elements rewrites the caps-lock LED of every
+                // seized keyboard every 3 s, which keeps this BLE link busy
+                // and was reported to stutter typing on other keyboards. The
+                // LED output characteristic stays in the GATT table so
+                // attribute handles do not shift (see the 1.7.2 GATT-cache
+                // incident); only the report map stops advertising it.
                 //
                 // Key arrays (6 bytes)
     0x95, 0x06, // Report Count (6)

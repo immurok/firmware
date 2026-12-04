@@ -1,0 +1,8 @@
+build/
+sdkconfig
+sdkconfig.old
+dependencies.lock
+managed_components/
+test/test_policy
+__pycache__/
+.cache/

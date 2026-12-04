@@ -1,0 +1,27 @@
+CONFIG_IDF_TARGET="esp32s3"
+
+# 控制台走原生 USB Serial/JTAG（S3 开发板上标 "USB" 的那个口）。
+# 板子只有 USB-UART 桥（标 "UART"/"COM" 的口）时，把下面这行换成
+#   CONFIG_ESP_CONSOLE_UART_DEFAULT=y
+# 然后删掉 sdkconfig 重新编译；hs_out.c 两种都支持。
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+
+# BLE：NimBLE host，central
+CONFIG_BT_ENABLED=y
+CONFIG_BT_NIMBLE_ENABLED=y
+CONFIG_BT_NIMBLE_ROLE_CENTRAL=y
+CONFIG_BT_NIMBLE_ROLE_OBSERVER=y
+# Peripheral 角色必须开：NimBLE 里「接收 notification」的 ATT 分发项被
+# BLE_GATTS 门控，而 GATTS 依赖 peripheral 角色（qc-firmware 踩过的坑）。
+CONFIG_BT_NIMBLE_ROLE_PERIPHERAL=y
+CONFIG_BT_NIMBLE_ROLE_BROADCASTER=n
+CONFIG_BT_NIMBLE_SECURITY_ENABLE=y
+CONFIG_BT_NIMBLE_SM_SC=y
+CONFIG_BT_NIMBLE_MAX_CONNECTIONS=1
+# bond 落 NVS：模拟「已配对主机重连」（LTK 直接加密，不重新配对）。
+# 串口命令 unpair 清掉。
+CONFIG_BT_NIMBLE_NVS_PERSIST=y
+
+# 事件在 NimBLE host 任务和 esp_timer 任务里直接 printf，默认栈偏紧
+CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE=8192
+CONFIG_ESP_TIMER_TASK_STACK_SIZE=6144

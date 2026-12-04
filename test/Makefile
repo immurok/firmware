@@ -4,7 +4,7 @@ CC      ?= cc
 CFLAGS  := -std=c11 -Wall -Wextra -Werror -g -O0 \
            -I. -I../APP/include -DIMMUROK_HOST_TEST
 SRC     := fake_eeprom.c
-TESTS   := test_smoke test_slots test_slot_meta test_snv test_tick test_fp_policy test_sha256 test_rng test_pair_policy test_totp test_ecc_ram_policy test_ecc_fast
+TESTS   := test_smoke test_slots test_slot_meta test_snv test_tick test_fp_policy test_sha256 test_rng test_pair_policy test_totp test_ecc_ram_policy test_ecc_fast test_timeout_hold_policy
 
 .PHONY: all clean
 all: $(TESTS)
@@ -41,6 +41,9 @@ test_totp: test_totp.c ../APP/totp_core.c ../LIB/sha1.c
 	$(CC) $(CFLAGS) -I../LIB -o $@ $^
 
 test_ecc_ram_policy: test_ecc_ram_policy.c
+	$(CC) $(CFLAGS) -o $@ $^
+
+test_timeout_hold_policy: test_timeout_hold_policy.c
 	$(CC) $(CFLAGS) -o $@ $^
 
 # micro-ecc 不是按 -Wextra -Werror 写的，两份拷贝单独用宽松选项编；宏定义与固件 Makefile 一致。

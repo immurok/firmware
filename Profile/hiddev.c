@@ -891,9 +891,12 @@ static void hidDevParamUpdateCB(uint16_t connHandle, uint16_t connInterval,
     // Inhibit deep sleep when supervision timeout is dangerously short.
     // macOS periodic param resets set timeout to ~720ms; deep sleep wake
     // latency can cause supervision timeout and disconnect.
-    extern volatile uint8_t g_sleep_inhibit;
+    // 持有最多一份，放弃协商即释放 —— 规则与来由见 timeout_hold_policy.h。
+    // had_retries == GIVEN_UP 是「被拒之后主机自己改的参数」，不算对请求的回应。
+    timeout_hold_on_params(&s_timeout_hold, &g_sleep_inhibit,
+                           connTimeout >= PARAM_OK_CONN_TIMEOUT,
+                           had_retries > 0 && had_retries != PARAM_UPDATE_GIVEN_UP);
     if(connTimeout >= PARAM_OK_CONN_TIMEOUT) {
-        if(g_sleep_inhibit > 0) g_sleep_inhibit--;  // Release BLE-timeout hold
         if(connSlaveLatency >= MIN_ACCEPTABLE_SLAVE_LATENCY) {
             // Phase 2 accepted (latency>=5 = 够省电) — good enough, stop asking.
             // latency=1..4 落到下方 else,继续 schedule 协商谈回 20。We would prefer the
@@ -928,7 +931,15 @@ static void hidDevParamUpdateCB(uint16_t connHandle, uint16_t connInterval,
             tmos_start_task(hidEmuTaskId, START_PARAM_UPDATE_EVT, PARAM_UPDATE_RETRY_DELAY);
         }
     } else {
-        g_sleep_inhibit++;  // Suppress sleep until params restored
+        if(timeout_hold_given_up(&s_timeout_hold))
+        {
+            // 主机回应了 TIMEOUT_HOLD_ANSWER_MAX 次仍给短超时：不再请求，持有已
+            // 释放。与「明确拒绝」同样处理，等超时恢复 / 断连 / 长操作重新开放。
+            PRINT("Param update: still short, giving up\n");
+            s_param_update_retries = PARAM_UPDATE_GIVEN_UP;
+            tmos_stop_task(hidEmuTaskId, START_PARAM_UPDATE_EVT);
+            return;
+        }
         // Timeout inadequate — retry Phase 1 quickly. Phase 1 (latency=0) is
         // rarely rejected so REREQUEST_DELAY isn't gated on retries like before.
         uint32_t delay = had_retries > 0
@@ -1064,7 +1075,10 @@ static void hidDevBattPeriodicTask(void)
         else
         {
             battTickCount = 0;
-            Batt_MeasLevel();
+            // 静默测量：只更新缓存，不发 BAS 通知。主机睡眠时链路仍在，通知会
+            // 把它唤醒（macOS 每 30min 亮屏一次，2026-12-02）。主机侧的值由
+            // 主机/用户主动触发的测量（GET_BATT_RAW、按键刷新）补齐。
+            Batt_MeasLevelQuiet();
             // 低电判定只在真正测量之后做（新鲜读数），不在每个周期 tick 上用
             // 缓存值判——否则每 37.5s 拿陈旧电量判断，刚连上就可能被误断。
             extern void HidEmu_CheckLowBatt(void);

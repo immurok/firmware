@@ -132,6 +132,13 @@ extern bStatus_t Batt_GetParameter(uint8_t param, void *value);
  */
 extern bStatus_t Batt_MeasLevel(void);
 
+// Same measurement, cached only — never notifies the host. Use for
+// device-initiated (timer) measurements; see battservice.c.
+extern bStatus_t Batt_MeasLevelQuiet(void);
+
+// Flush the cached level to the host if it has not been notified yet (no ADC).
+extern void Batt_NotifyIfStale(void);
+
 /*********************************************************************
  * @fn      Batt_Setup
  *
