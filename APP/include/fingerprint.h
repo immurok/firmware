@@ -31,7 +31,23 @@
 // wrist) under mode 1. Capture 6 is "back to center": it overlaps capture 1 on
 // purpose, so the enroll SM switches the module to FP_ENROLL_LAST_MODE for
 // that one capture (see hidkbd.c FP_ENROLL_EVT).
-#define FP_ENROLL_CAPTURES      6       // Captures per enrollment (5 spread + 1 center repeat)
+#define FP_ENROLL_CAPTURES      6       // Default captures per enrollment (5 spread + 1 center repeat)
+
+// ENROLL_START may ask for more captures (optional payload byte 1, see
+// fp_policy_enroll_captures) so the template also covers the finger edges and
+// tip, not just a flat press. Each capture takes its own CharBuffer and the
+// R559S has 12 of them (enrollment took 12 captures, buffers 1..12, until the
+// 2026-06 switch to mode 1), so that is the ceiling. Whatever the count, the rule above still holds: every capture
+// but the last runs under mode 1 (a new area each time) and the last one is
+// "back to center" under FP_ENROLL_LAST_MODE.
+//
+// Suggested guidance for FP_ENROLL_CAPTURES_EXTENDED, which keeps steps 1..5
+// and the final center press of the default sequence:
+//   1 center  2 tilt left  3 tilt right  4 toward fingertip  5 toward wrist
+//   6 roll onto the left edge  7 roll onto the right edge
+//   8 fingertip only (finger at a steeper angle)  9 back to center
+#define FP_ENROLL_CAPTURES_MAX       12
+#define FP_ENROLL_CAPTURES_EXTENDED  9
 
 // R559S enrollment logic mode (system register 3, via PS_WriteReg 0x0E):
 //   0 = no area control (factory default)
