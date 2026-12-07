@@ -177,6 +177,7 @@ static uint32_t s_enroll_substate_start = 0;
 static uint32_t s_enroll_start = 0;     // Timeout tracking
 static uint8_t s_enroll_capture = 0;    // Current capture count (0 to FP_ENROLL_CAPTURES-1)
 static uint8_t s_enroll_overlap_retries = 0;  // (mode 1) consecutive 0x28 overlap rejects for current slice
+static uint8_t s_enroll_total = FP_ENROLL_CAPTURES;  // captures for this enrollment (ENROLL_START byte 1)
 // Set when ENROLL_START was unlocked by an FP gate verify (existing finger
 // re-enroll). The verify finger is guaranteed still on the sensor when the
 // enroll state machine starts, so step 0 must wait for a lift before capture
@@ -273,7 +274,9 @@ static uint32_t s_search_substate_start = 0;
 #define FP_ENROLL_GET_IMAGE_TMO_MS  400
 #define FP_ENROLL_GEN_CHAR_TMO_MS   1000
 #define FP_ENROLL_WAIT_LIFT_TMO_MS  300
-#define FP_ENROLL_REG_MODEL_TMO_MS  1000
+// RegModel merges every capture (up to FP_ENROLL_CAPTURES_MAX); give the
+// longer merges headroom. Only a failing merge waits this long.
+#define FP_ENROLL_REG_MODEL_TMO_MS  2000
 #define FP_ENROLL_STORE_TMO_MS      1000
 #ifndef FP_USE_AUTO_IDENTIFY
 // Manual 3-step: each state does send+recv in one call to avoid UART FIFO overflow
@@ -3717,6 +3720,7 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
                         s_search_active = 0;
                         tmos_stop_task(hidEmuTaskId, FP_SEARCH_EVT);
                         s_enroll_page_id = s_pending_payload[0];
+                        s_enroll_total = s_pending_payload[1];  // validated at ENROLL_START
                         s_enroll_step = 0;
                         s_enroll_substate = 0;
                         s_enroll_capture = 0;
@@ -4123,7 +4127,7 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
         extern int fp_recv_ack(uint8_t *ack, uint8_t *data, uint16_t *len, uint32_t timeout_ms);
         extern void uart_flush(void);
 
-        #define ENROLL_TOTAL  FP_ENROLL_CAPTURES
+        #define ENROLL_TOTAL  s_enroll_total   // set from ENROLL_START, 6..FP_ENROLL_CAPTURES_MAX
         #define ENROLL_TIMEOUT_MS  20000   // 20s per-step timeout (waiting for finger)
         // (mode 1) max consecutive 0x28 overlap rejects on one slice before we
         // accept it anyway, so a finger that can't yield a new area can't deadlock.
@@ -4142,6 +4146,11 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
 
         case 0: {
             // ── INIT: wake module, start green blink ──
+            // ENROLL_START already validated the count; re-check so a bad
+            // value can never index past CharBuffer FP_ENROLL_CAPTURES_MAX.
+            if(s_enroll_total < FP_ENROLL_CAPTURES || s_enroll_total > FP_ENROLL_CAPTURES_MAX) {
+                s_enroll_total = FP_ENROLL_CAPTURES;
+            }
             PRINT_V("ENROLL_EVT: manual enroll finger %d (slot %d, %d captures)\n",
                   s_enroll_page_id, FP_SLOT(s_enroll_page_id), ENROLL_TOTAL);
             s_enroll_substate = 0;
@@ -6462,18 +6471,20 @@ static void HidEmu_ImmurokCommandCB(uint16_t connHandle, uint8_t *pData, uint8_t
         break;
 
     case IMMUROK_CMD_ENROLL_START:
-        // Payload: [fingerId:1]
+        // Payload: [fingerId:1] [captures:1, optional — see fp_policy_enroll_captures]
         if(payloadLen < 1) {
             rspBuf[0] = IMMUROK_RSP_INVALID_PARAM;
             break;
         }
         {
             uint8_t fingerId = pData[2];
-            PRINT_V("  ENROLL_START finger=%d\n", fingerId);
+            uint8_t captures = fp_policy_enroll_captures(&pData[2],
+                                                         payloadLen > 2 ? 2 : (uint8_t)payloadLen);
+            PRINT_V("  ENROLL_START finger=%d captures=%d\n", fingerId, captures);
 
             if(s_enroll_active) {
                 rspBuf[0] = IMMUROK_RSP_BUSY;
-            } else if(fingerId >= FP_USER_MAX) {
+            } else if(fingerId >= FP_USER_MAX || captures == 0) {
                 rspBuf[0] = IMMUROK_RSP_INVALID_PARAM;
             } else {
                 uint16_t ubm = fp_user_bitmap();
@@ -6497,12 +6508,14 @@ static void HidEmu_ImmurokCommandCB(uint16_t connHandle, uint8_t *pData, uint8_t
                     s_pending_cmd = IMMUROK_CMD_ENROLL_START;
                     s_pending_cmd_start = TMOS_GetSystemClock();
                     s_pending_payload[0] = fingerId;
-                    s_pending_payload_len = 1;
+                    s_pending_payload[1] = captures;
+                    s_pending_payload_len = 2;
                     fp_gate_enter();
                     rspBuf[0] = IMMUROK_RSP_WAIT_FP;
                 } else {
                     // No fingerprints yet, allow directly
                     s_enroll_page_id = fingerId;
+                    s_enroll_total = captures;
                     s_enroll_step = 0;
                     s_enroll_substate = 0;
                     s_enroll_capture = 0;

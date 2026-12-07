@@ -59,8 +59,35 @@ static void test_gate_required_only_with_auth_finger(void)
     CHECK(fp_policy_gate_required(B(2) | SW), "auth + switch: gate");
 }
 
+/* GitHub issue #2：ENROLL_START 可选第二字节请求更多采集次数。 */
+static void test_enroll_captures(void)
+{
+    uint8_t p[2] = { 0, 0 };
+
+    CHECK(fp_policy_enroll_captures(p, 1) == FP_ENROLL_CAPTURES, "legacy [fingerId] payload -> default 6");
+    CHECK(fp_policy_enroll_captures(p, 2) == FP_ENROLL_CAPTURES, "captures byte 0 -> default 6");
+
+    p[1] = FP_ENROLL_CAPTURES;
+    CHECK(fp_policy_enroll_captures(p, 2) == FP_ENROLL_CAPTURES, "6 explicitly -> 6");
+    p[1] = FP_ENROLL_CAPTURES_EXTENDED;
+    CHECK(fp_policy_enroll_captures(p, 2) == FP_ENROLL_CAPTURES_EXTENDED, "extended count accepted");
+    p[1] = FP_ENROLL_CAPTURES_MAX;
+    CHECK(fp_policy_enroll_captures(p, 2) == FP_ENROLL_CAPTURES_MAX, "max (12 CharBuffers) accepted");
+
+    p[1] = FP_ENROLL_CAPTURES - 1;
+    CHECK(fp_policy_enroll_captures(p, 2) == 0, "fewer than the default -> invalid");
+    p[1] = FP_ENROLL_CAPTURES_MAX + 1;
+    CHECK(fp_policy_enroll_captures(p, 2) == 0, "more than the CharBuffers -> invalid");
+    p[1] = 255;
+    CHECK(fp_policy_enroll_captures(p, 2) == 0, "255 -> invalid");
+
+    CHECK(FP_ENROLL_CAPTURES_EXTENDED > FP_ENROLL_CAPTURES &&
+          FP_ENROLL_CAPTURES_EXTENDED <= FP_ENROLL_CAPTURES_MAX, "extended count is in range");
+}
+
 int main(void)
 {
+    RUN(test_enroll_captures);
     RUN(test_gate_required_only_with_auth_finger);
     RUN(test_auth_bits_exclude_switch);
     RUN(test_delete_last_auth_with_switch_refused);

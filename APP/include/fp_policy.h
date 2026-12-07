@@ -52,4 +52,21 @@ static inline bool fp_policy_enroll_allowed(uint16_t ubm, uint8_t fid)
     return fp_policy_auth_bits(ubm) != 0;              /* 先有认证指纹才能录切换指纹 */
 }
 
+/* ENROLL_START 的采集次数（GitHub issue #2：只录 6 次时手指稍一侧倾或用指尖
+ * 就认不出来）。载荷 [fingerId] 或 [fingerId, captures]：
+ *   - 没有第二字节或为 0：FP_ENROLL_CAPTURES（6），现有 App 的 6 步引导不变
+ *   - FP_ENROLL_CAPTURES..FP_ENROLL_CAPTURES_MAX：按请求的次数录
+ *   - 其他（少于 6 或超过 CharBuffer 数）：返回 0，调用方回 INVALID_PARAM
+ * 次数由 App 决定，因为每一步按哪里的引导文案在 App 里；固件只保证最后
+ * 一次是「回正中」（模式 0）。旧固件忽略第二字节、仍录 6 次，App 以状态帧
+ * byte[3] 的总数为准选引导即可两边兼容。 */
+static inline uint8_t fp_policy_enroll_captures(const uint8_t *payload, uint8_t len)
+{
+    if (len < 2 || payload[1] == 0)
+        return FP_ENROLL_CAPTURES;
+    if (payload[1] < FP_ENROLL_CAPTURES || payload[1] > FP_ENROLL_CAPTURES_MAX)
+        return 0;
+    return payload[1];
+}
+
 #endif /* FP_POLICY_H */
