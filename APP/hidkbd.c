@@ -307,6 +307,21 @@ static uint32_t s_sleep_retry_cycle_tick = 0;  // tick when current cycle starte
 
 // Fingerprint notify retry state (HID wake + ACK mechanism)
 static uint8_t s_fp_notify_pending = 0;     // Has pending notification awaiting ACK
+
+// ── 指纹诊断模式（IMMUROK_CMD_FP_DIAG，App 的指纹调试页）──────────────────
+// 开着时把每次触摸的结局上报给 App（哪一步失败、模组确认码、命中槽位、分数、
+// 耗时），用来查「某些用户识别率低」到底是图像质量、模板还是门槛的问题。
+// 同时主动匹配不发 0x21、切换指纹不切主机：调试页里的触摸只测不办事。
+// 带 60 秒有效期，App 续期；App 崩了/页面没关干净也不会把解锁永久关掉。
+#define FP_DIAG_MATCH        0   // 命中且分数过线
+#define FP_DIAG_BELOW_FLOOR  1   // 模组说命中，但分数低于 FP_MIN_MATCH_SCORE
+#define FP_DIAG_NO_MATCH     2   // 模组搜索未命中（ack 多为 0x09）
+#define FP_DIAG_NO_IMAGE     3   // 超时没搜成：ack=最后一次 GenChar 失败码（0x06 太乱 / 0x07 太小），0=没采到图
+#define FP_DIAG_NO_FINGER    4   // 传感器上电后没看到手指（一碰即走）
+#define FP_DIAG_TTL_TICKS    (60u * 1600u)
+static uint8_t  s_fp_diag = 0;
+static uint32_t s_fp_diag_start = 0;
+static uint8_t  s_fp_diag_gen_ack = 0;      // 本次触摸最后一次 GenChar 失败的确认码
 static uint32_t s_fp_notify_start_time = 0; // Start time for 15s timeout
 static uint8_t s_fp_notify_data[64];        // Cached notification data (0x21 + page_id + pwd)
 static uint8_t s_fp_notify_len = 0;         // Length of cached data
@@ -2147,6 +2162,24 @@ static void long_op_reject(immurok_ecdh_state_t st)
 #endif
 }
 
+static uint8_t fp_diag_active(void)
+{
+    if(s_fp_diag && (uint32_t)(TMOS_GetSystemClock() - s_fp_diag_start) > FP_DIAG_TTL_TICKS)
+        s_fp_diag = 0;
+    return s_fp_diag;
+}
+
+static void fp_diag_report(uint8_t code, uint8_t ack, uint16_t slot, uint16_t score)
+{
+    s_fp_diag_gen_ack = 0;
+    if(!fp_diag_active()) return;
+    uint32_t ms = immurok_ticks_to_ms(TMOS_GetSystemClock() - s_search_start_time);
+    uint8_t buf[8] = { IMMUROK_NTF_FP_DIAG, code, ack, (uint8_t)slot,
+                       (uint8_t)score, (uint8_t)(score >> 8),
+                       (uint8_t)ms, (uint8_t)(ms >> 8) };
+    ImmurokService_SendResponse(buf, 8);
+}
+
 uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
 {
     if(events & SYS_EVENT_MSG)
@@ -3213,6 +3246,7 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
                 else
                 {
                     PRINT("FP search timeout\n");
+                    fp_diag_report(FP_DIAG_NO_IMAGE, s_fp_diag_gen_ack, 0, 0);
 #if HAS_RGB_LED
                     led_solid('R', LED_FLASH_TICKS);
 #elif HAS_FP_LED
@@ -3322,6 +3356,7 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
                         // "no finger" → user has lifted, cancel any armed
                         // long-press lock timer.
                         PRINT("GET_IMAGE: no finger (false touch), standby\n");
+                        fp_diag_report(FP_DIAG_NO_FINGER, ack, 0, 0);
                         s_search_active = 0;
                         s_wait_finger_lift = 0;
 #if HAS_RGB_LED
@@ -3374,6 +3409,7 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
                 else
                 {
                     PRINT("FP gen_char failed\n");
+                    s_fp_diag_gen_ack = (ret == FP_OK) ? ack : 0xFF;
                     s_search_state = 0;
                     tmos_start_task(hidEmuTaskId, FP_SEARCH_EVT, 32);  // 20ms retry
                 }
@@ -3419,12 +3455,16 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
                     // chips that defaulted to ScoreLevel < 5 before fp_init
                     // could write the strict level (e.g. on first boot
                     // before the WriteReg lands).
+                    fp_diag_report(match_score < FP_MIN_MATCH_SCORE ? FP_DIAG_BELOW_FLOOR : FP_DIAG_MATCH,
+                                   ack, raw_page_id, match_score);
                     if(match_score < FP_MIN_MATCH_SCORE) {
                         PRINT("FP score %d < %d, rejecting (raw_slot=%d)\n",
                               match_score, FP_MIN_MATCH_SCORE, raw_page_id);
                         ack = FP_ACK_NOT_FOUND;
                         raw_page_id = 0;
                     }
+                } else {
+                    fp_diag_report(FP_DIAG_NO_MATCH, ack, 0, 0);
                 }
                 search_done = 1;
                 break;  // fall through to shared result handling
@@ -3611,7 +3651,7 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
                 // 双主机：专用切换指纹只切主机，绝不落入下面任何一条认证
                 // 路径。放在这里（LED / 优先级分发之前）就是为了让它无法
                 // 被当成认证使用。
-                if(page_id == FP_SWITCH_SLOT) {
+                if(page_id == FP_SWITCH_SLOT && !fp_diag_active()) {
                     uint8_t target = (immurok_security_active_slot() == IMMUROK_SLOT_1)
                                    ? IMMUROK_SLOT_2 : IMMUROK_SLOT_1;
 
@@ -3646,6 +3686,16 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
                     immurok_slots_set_active(target);
                     DelayMs(50);
                     SYS_ResetExecute();   // BLE 地址在 init 时消费，须重启
+                }
+
+                // 诊断模式下的切换指纹：结果已上报，不切主机，也绝不能往下
+                // 落进认证路径（切换指纹永远不参与认证，有门在等也不行）。
+                if(page_id == FP_SWITCH_SLOT) {
+#if HAS_RGB_LED
+                    led_solid('B', 0);
+#endif
+                    fp_reset_power_timer();
+                    break;
                 }
 
                 // 走到这里说明不是切换指纹。若没有 app 接收结果，就按原来的
@@ -3904,7 +3954,8 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
                     immurok_security_auth_cancel();
                 }
                 // Priority 3: Proactive match - send signed 0x21 notification
-                else
+                // （诊断模式下不发：结果已经由 fp_diag_report 报过，这次触摸不解锁）
+                else if(!fp_diag_active())
                 {
                     PRINT_V("FP match OK (no pending auth) - sending signed notify\n");
 
@@ -4644,10 +4695,11 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
 
         case 6: {
             // ── DUPLICATE CHECK: PS_Search (0x04) the capture just taken ──
-            // Two slots holding the same finger break slot semantics: a touch
-            // resolves to whichever slot the module happens to return, so a
-            // finger enrolled both as the switch finger (FP_SWITCH_SLOT) and
-            // as an auth finger would switch hosts or authenticate at random.
+            // A touch resolves to whichever slot the module happens to return,
+            // so a finger enrolled both as the switch finger (FP_SWITCH_SLOT)
+            // and as an auth finger would switch hosts or authenticate at
+            // random. Only that cross-kind case is refused; the same finger in
+            // two auth slots is allowed (see fp_policy_enroll_duplicate).
             // Every capture is searched, not just the first, so one weak image
             // can't let a duplicate through. A hit on the slot being
             // re-enrolled is fine — StoreChar overwrites it.
@@ -4677,7 +4729,7 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
             if(ret == FP_OK && ack == FP_ACK_SUCCESS && result_len == 4) {
                 uint16_t hit_slot  = (search_result[0] << 8) | search_result[1];
                 uint16_t hit_score = (search_result[2] << 8) | search_result[3];
-                if(hit_score >= FP_MIN_MATCH_SCORE && hit_slot != FP_SLOT(s_enroll_page_id)) {
+                if(hit_score >= FP_MIN_MATCH_SCORE && fp_policy_enroll_duplicate(FP_SLOT(s_enroll_page_id), hit_slot)) {
                     PRINT("ENROLL_EVT: duplicate of slot %d (score %d), abort\n", hit_slot, hit_score);
                     // Leave the module in spread mode if we stopped on the
                     // last capture (step 0 would re-assert it anyway).
@@ -5712,6 +5764,7 @@ static void hidEmuStateCB(gapRole_States_t newState, gapRoleEvent_t *pEvent)
                 s_enroll_capture = 0;
                 s_gate_fail_count = 0;
                 s_gate_preheat = 0;
+                s_fp_diag = 0;
                 s_deferred_delete_id = 0xFF;
                 s_wait_finger_lift = 0;
                 s_fp_gate_last[0] = 0;  // invalidate all gate cooldowns on disconnect
@@ -6305,6 +6358,17 @@ static void HidEmu_ImmurokCommandCB(uint16_t connHandle, uint8_t *pData, uint8_t
                 s_fp_notify_pending = 0;
             }
         }
+        break;
+
+    case IMMUROK_CMD_FP_DIAG:
+        // Payload: [on:1]。重发即续期。
+        if(payloadLen < 1) {
+            rspBuf[0] = IMMUROK_RSP_INVALID_PARAM;
+            break;
+        }
+        s_fp_diag = pData[2] ? 1 : 0;
+        s_fp_diag_start = TMOS_GetSystemClock();
+        rspBuf[0] = IMMUROK_RSP_OK;
         break;
 
     case IMMUROK_CMD_FP_LIST:
@@ -6965,7 +7029,6 @@ static void HidEmu_ImmurokCommandCB(uint16_t connHandle, uint8_t *pData, uint8_t
             } else {
                 rspBuf[0] = IMMUROK_RSP_INVALID_PARAM;
             }
-            PRINT_V("  KEY_READ cat=%d idx=%d off=%d chunk=%d\n", cat, idx, off, chunk);
         }
         break;
 
@@ -6986,7 +7049,6 @@ static void HidEmu_ImmurokCommandCB(uint16_t connHandle, uint8_t *pData, uint8_t
             } else {
                 rspBuf[0] = IMMUROK_RSP_INVALID_PARAM;
             }
-            PRINT_V("  KEY_WRITE cat=%d idx=%d off=%d len=%d\n", cat, idx, off, data_len);
         }
         break;
 
@@ -7080,7 +7142,6 @@ static void HidEmu_ImmurokCommandCB(uint16_t connHandle, uint8_t *pData, uint8_t
             uint8_t idx = pData[3];
             uint8_t hash_off = pData[4];
             uint8_t data_len = payloadLen - 3;
-            PRINT_V("  KEY_SIGN idx=%d off=%d len=%d\n", idx, hash_off, data_len);
 
             // Store hash fragment into pending_payload
             if(hash_off + data_len <= 32) {

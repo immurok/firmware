@@ -59,8 +59,21 @@ static void test_gate_required_only_with_auth_finger(void)
     CHECK(fp_policy_gate_required(B(2) | SW), "auth + switch: gate");
 }
 
+/* 1.9.4：查重只拒「认证槽 ↔ 切换槽」。同一根手指录进两个认证槽放行。 */
+static void test_enroll_duplicate_only_across_kinds(void)
+{
+    CHECK(!fp_policy_enroll_duplicate(1, 0), "auth slot 1, hit auth slot 0 -> allowed");
+    CHECK(!fp_policy_enroll_duplicate(0, 4), "auth slot 0, hit auth slot 4 -> allowed");
+    CHECK(fp_policy_enroll_duplicate(FP_SWITCH_SLOT, 0), "switch slot, hit an auth slot -> refuse");
+    CHECK(fp_policy_enroll_duplicate(FP_SWITCH_SLOT, 4), "switch slot, hit auth slot 4 -> refuse");
+    CHECK(fp_policy_enroll_duplicate(2, FP_SWITCH_SLOT), "auth slot, hit the switch slot -> refuse");
+    CHECK(!fp_policy_enroll_duplicate(3, 3), "re-enrolling auth slot 3, hit itself -> not a duplicate");
+    CHECK(!fp_policy_enroll_duplicate(FP_SWITCH_SLOT, FP_SWITCH_SLOT), "re-enrolling the switch slot, hit itself -> not a duplicate");
+}
+
 int main(void)
 {
+    RUN(test_enroll_duplicate_only_across_kinds);
     RUN(test_gate_required_only_with_auth_finger);
     RUN(test_auth_bits_exclude_switch);
     RUN(test_delete_last_auth_with_switch_refused);

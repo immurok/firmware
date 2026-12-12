@@ -52,4 +52,19 @@ static inline bool fp_policy_enroll_allowed(uint16_t ubm, uint8_t fid)
     return fp_policy_auth_bits(ubm) != 0;              /* 先有认证指纹才能录切换指纹 */
 }
 
+/* 登记查重（1.8.9 引入，1.9.4 收窄）：本次采集在库里命中了别的槽位，要不要
+ * 中止登记。
+ *
+ * 查重要防的是「同一根手指既是切换指纹又是认证指纹」：一次触摸落到哪个槽
+ * 由模组决定，于是时而切主机、时而认证。这只发生在认证槽 ↔ 切换槽之间。
+ * 两个认证槽存同一根手指没有语义冲突（命中哪个都是认证通过），而且对识别
+ * 率差的用户有用：同一根手指按不同姿势/干湿状态各录一遍。所以只拒跨类别。
+ * 命中正在登记的槽位本身不算重复（StoreChar 会覆盖它）。 */
+static inline bool fp_policy_enroll_duplicate(uint8_t enroll_slot, uint16_t hit_slot)
+{
+    if (hit_slot == enroll_slot)
+        return false;
+    return (enroll_slot == FP_SWITCH_SLOT) != (hit_slot == FP_SWITCH_SLOT);
+}
+
 #endif /* FP_POLICY_H */

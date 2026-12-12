@@ -37,7 +37,14 @@ extern "C" {
 #define IMMUROK_CMD_ENROLL_CANCEL  0x11
 #define IMMUROK_CMD_DELETE_FP       0x12
 #define IMMUROK_CMD_FP_LIST         0x13
+// 指纹诊断模式（1.9.5+）。载荷 [on:1]，应答 [OK]。开着的时候每次触摸的结果
+// 用 IMMUROK_NTF_FP_DIAG 上报，主动匹配不再发 0x21（不解锁、不切主机）。
+// 60 秒自动失效，App 在调试页开着时定期重发续期；断连即关。
+#define IMMUROK_CMD_FP_DIAG         0x14
 #define IMMUROK_CMD_FP_MATCH_ACK    0x22
+// MCU → App: [0x24][code][ack][slot][score:2 LE][ms:2 LE]，仅诊断模式下发。
+//   code: FP_DIAG_*（见 hidkbd.c）；ack: 模组原始确认码；ms: 触摸起算的耗时
+#define IMMUROK_NTF_FP_DIAG         0x24
 // MCU → App. No payload. App decides based on current screen state:
 //   locked   → ignore (in case it follows a 0x21 unlock notify)
 //   unlocked → trigger system lock (drop preceding 0x21 if any)
