@@ -155,8 +155,42 @@ static void test_reset_clears_gen_and_peer(void)
     CHECK(slot_meta_get_peer(IMMUROK_SLOT_1, &t, out) == -1, "peer cleared after reset");
 }
 
+static void test_flags_default_zero_and_persist(void)
+{
+    fake_eeprom_reset();
+    CHECK(slot_meta_flags() == 0, "blank page -> flags 0");
+    CHECK(slot_meta_set_flags(SLOT_META_FLAG_FP_RELAXED) == 0, "set ok");
+    CHECK(slot_meta_flags() == SLOT_META_FLAG_FP_RELAXED, "flag reads back");
+    CHECK(slot_meta_set_flags(0) == 0, "clear ok");
+    CHECK(slot_meta_flags() == 0, "flag cleared");
+}
+
+static void test_flags_keep_gen_and_peer(void)
+{
+    uint8_t addr[6] = {1, 2, 3, 4, 5, 6}, out[6], t = 0;
+    fake_eeprom_reset();
+    slot_meta_bump_gen(IMMUROK_SLOT_2);
+    slot_meta_set_peer(IMMUROK_SLOT_1, 1, addr);
+    CHECK(slot_meta_set_flags(SLOT_META_FLAG_FP_RELAXED) == 0, "set ok");
+    CHECK(slot_meta_gen(IMMUROK_SLOT_2) == 1, "gen survives a flag write");
+    CHECK(slot_meta_get_peer(IMMUROK_SLOT_1, &t, out) == 0 && memcmp(out, addr, 6) == 0, "peer survives a flag write");
+    slot_meta_bump_gen(IMMUROK_SLOT_1);
+    CHECK(slot_meta_flags() == SLOT_META_FLAG_FP_RELAXED, "flag survives a gen bump");
+}
+
+static void test_flags_cleared_by_reset(void)
+{
+    fake_eeprom_reset();
+    slot_meta_set_flags(SLOT_META_FLAG_FP_RELAXED);
+    slot_meta_reset();
+    CHECK(slot_meta_flags() == 0, "factory reset puts the floor back to default");
+}
+
 int main(void)
 {
+    RUN(test_flags_default_zero_and_persist);
+    RUN(test_flags_keep_gen_and_peer);
+    RUN(test_flags_cleared_by_reset);
     RUN(test_blank_gen_is_zero);
     RUN(test_bump_persists);
     RUN(test_bad_slot_rejected);

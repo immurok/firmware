@@ -265,6 +265,36 @@ static uint16_t calc_checksum(const uint8_t *data, uint16_t len)
     return sum;
 }
 
+// PS_AutoIdentify (0x32) 发出去之后、模组还没回任何包。这条命令会一直等
+// 手指（实测 1.5s 以上），期间模组不理别的命令 —— 包括 GET_IMAGE 和
+// PS_Sleep。调用方的状态机被外部掐掉时（GATE_CANCEL、断连、取消登记、
+// 按键恢复）模组还卡在里面，下一条命令就没应答；接着断电时 PS_Sleep 也
+// 没应答，模组没进 standby，触摸中断从此不来，只能按按键恢复。
+// 2026-12-13 真机：诊断页连按时 App 在命中后发 GATE_CANCEL，正好掐在自学习
+// 的 0x32 上，随后触摸报「一碰即走」（GET_IMAGE 400ms 无应答）→ 传感器失效。
+// 所以在发命令这一层兜住：上一条 0x32 没回过包，就先发 PS_Cancel 并等它
+// 应答，再发新命令。无论谁、从哪条路径放弃了 0x32 都走得到这里。
+static uint8_t s_ai_pending = 0;
+
+static int fp_send_cmd_impl(uint8_t cmd, const uint8_t *params, uint16_t param_len, int flush);
+
+static void fp_cancel_auto_identify(void)
+{
+    s_ai_pending = 0;
+    fp_parser_reset();
+    fp_send_cmd_impl(CMD_CANCEL, NULL, 0, 1);
+    // 墙钟上限 250ms（真机上取消应答 30–175ms 到）。不泵 TMOS：调用点
+    // 可能在任何上下文里，只喂狗。
+    uint32_t start = RTC_GetCycle32k();
+    uint8_t ack;
+    while ((uint32_t)(RTC_GetCycle32k() - start) < 32768 / 4) {
+        WWDG_SetCounter(0);
+        if (fp_try_parse_packet(&ack, NULL, NULL) != FP_ERR_TIMEOUT) break;
+    }
+    PRINT("AutoIdentify cancelled before next cmd\n");
+    fp_parser_reset();
+}
+
 // Build + transmit a command packet. When `flush` is true the RX ring is
 // reset before sending — the usual case for fresh request/response pairs.
 // Set `flush` false in caller-managed retry sequences where a late-arriving
@@ -273,6 +303,12 @@ static int fp_send_cmd_impl(uint8_t cmd, const uint8_t *params, uint16_t param_l
 {
     static uint8_t packet[64];  // static: save 64B stack (only 512B total)
     uint16_t len = 0;
+
+    // Must run before `packet` is touched: the cancel reuses it.
+    if (s_ai_pending && cmd != CMD_CANCEL) {
+        fp_cancel_auto_identify();
+    }
+    s_ai_pending = (cmd == CMD_AUTO_IDENTIFY);
 
     // Header
     packet[len++] = FP_HEADER_1;
@@ -501,6 +537,7 @@ int fp_try_parse_packet(uint8_t *ack_code, uint8_t *params, uint16_t *param_len)
         }
 
         fp_parser_reset();
+        s_ai_pending = 0;   // the module answered something: it is not stuck in 0x32
         return FP_OK;
     }
 }
@@ -669,6 +706,7 @@ void fp_finish_off(void)
 #endif
 
     s_powered_on = false;
+    s_ai_pending = 0;   // VCC is off: whatever the module was doing is gone
     if(g_sleep_inhibit > 0) g_sleep_inhibit--;  // Release FP hold on sleep inhibit
     s_password_verified = false;  // Need to re-verify after power on
     PRINT("Fingerprint power OFF\n");
@@ -1109,6 +1147,11 @@ int fp_set_score_level(uint8_t level)
     PRINT("ScoreLevel write FAILED after 3 attempts — sensor at level %d\n",
           s_cur_score_level);
     return FP_ERR_FAIL;
+}
+
+uint8_t fp_score_level(void)
+{
+    return s_cur_score_level;
 }
 
 int fp_set_enroll_mode(uint8_t mode)

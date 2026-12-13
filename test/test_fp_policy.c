@@ -71,8 +71,32 @@ static void test_enroll_duplicate_only_across_kinds(void)
     CHECK(!fp_policy_enroll_duplicate(FP_SWITCH_SLOT, FP_SWITCH_SLOT), "re-enrolling the switch slot, hit itself -> not a duplicate");
 }
 
+/* 1.9.6：「提高识别度」把门槛从 150 放到 100，但只在模组 ScoreLevel 确认是 5 时。 */
+static void test_score_floor(void)
+{
+    CHECK(fp_policy_score_floor(false, 5) == 150, "default floor is 150");
+    CHECK(fp_policy_score_floor(true, 5) == 100, "relaxed + level 5 -> 100");
+    CHECK(fp_policy_score_floor(true, 3) == 150, "relaxed but module at level 3 -> stay 150");
+    CHECK(fp_policy_score_floor(true, 0) == 150, "relaxed but level unknown -> stay 150");
+    CHECK(fp_policy_score_floor(false, 3) == 150, "not relaxed, level 3 -> 150");
+}
+
+/* 1.9.6：进模板的 9 次（5 次分角度 + 4 次边缘）都要求换位置（mode 1）。 */
+static void test_enroll_mode_per_capture(void)
+{
+    CHECK(fp_policy_enroll_mode(1) == 1, "capture 1 spread");
+    CHECK(fp_policy_enroll_mode(FP_ENROLL_SPREAD) == 1, "last spread capture still mode 1");
+    CHECK(fp_policy_enroll_mode(FP_ENROLL_SPREAD + 1) == 0, "past the spread captures: no area control");
+    CHECK(fp_policy_enroll_mode(FP_ENROLL_CAPTURES) == 1, "every template capture is mode 1");
+    CHECK(FP_ENROLL_SPREAD <= FP_ENROLL_CAPTURES, "spread captures are template captures");
+    CHECK(FP_ENROLL_STEPS == 9, "9 presses in total");
+    CHECK(FP_ENROLL_CAPTURES <= 12, "module has 12 feature buffers per template");
+}
+
 int main(void)
 {
+    RUN(test_score_floor);
+    RUN(test_enroll_mode_per_capture);
     RUN(test_enroll_duplicate_only_across_kinds);
     RUN(test_gate_required_only_with_auth_finger);
     RUN(test_auth_bits_exclude_switch);

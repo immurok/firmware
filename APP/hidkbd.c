@@ -171,11 +171,12 @@ uint8_t hidEmuTaskId = INVALID_TASK_ID;
 // Fingerprint enrollment state
 static uint8_t s_enroll_active = 0;
 static uint16_t s_enroll_page_id = 0;   // User finger ID (0 to FP_USER_MAX-1)
-static uint8_t s_enroll_step = 0;       // 0=init, 1=get_image, 2=gen_char, 3=wait_lift, 4=merge, 5=store
+static uint8_t s_enroll_step = 0;       // 0=init, 1=get_image, 2=gen_char, 3=wait_lift, 4=merge, 5=store, 6=dup check, 7=reinforce
+static uint8_t s_enroll_stored = 0;     // template is in the module; what follows is reinforcement only
 static uint8_t s_enroll_substate = 0;   // 0=send command, 1=poll response
 static uint32_t s_enroll_substate_start = 0;
 static uint32_t s_enroll_start = 0;     // Timeout tracking
-static uint8_t s_enroll_capture = 0;    // Current capture count (0 to FP_ENROLL_CAPTURES-1)
+static uint8_t s_enroll_capture = 0;    // Presses done so far (0 to FP_ENROLL_STEPS)
 static uint8_t s_enroll_overlap_retries = 0;  // (mode 1) consecutive 0x28 overlap rejects for current slice
 // Set when ENROLL_START was unlocked by an FP gate verify (existing finger
 // re-enroll). The verify finger is guaranteed still on the sensor when the
@@ -198,7 +199,31 @@ static uint8_t s_gate_fail_count = 0;      // FP match failure count in current 
 // silently failed on that boot and the chip stayed at default 3, where
 // false-match scores can land in 100-150 range. fp_set_score_level now also
 // verifies the write; the bumped MIN_SCORE is belt-and-suspenders.
-#define FP_MIN_MATCH_SCORE   150
+// 1.9.6: the floor is 150 by default and 100 when the user turned on "improve
+// recognition" in the App (IMMUROK_CMD_FP_TUNE, persisted in slot_meta flags)
+// AND the module's ScoreLevel is confirmed 5 — see fp_policy_score_floor().
+static uint8_t s_fp_relaxed = 0;
+#define FP_MIN_MATCH_SCORE   fp_policy_score_floor(s_fp_relaxed, fp_score_level())
+
+// 自学习（1.9.6）。手册 §4.4.2.2：一站式验证 PS_AutoIdentify（0x32）得分高于
+// 最高阈值、且目标模板不完整时，模组用这次采到的特征补模板的空白区域。
+// 手动三步搜索（GET_IMAGE/GEN_CHAR/SEARCH）不会学习，所以在一次正常命中、
+// 结果已经发给主机之后，趁手指还在，对命中的那个槽位再发一次 1:1 的 0x32：
+//   - 解锁快慢和判定逻辑都不变（结果早就发出去了），学习只是顺带的；
+//   - 只有过了固件门槛的命中才会走到这里，学不学、学多少由模组自己定；
+//   - 有指纹门命令在等的那次触摸不学（紧接着要做 ECC / 登记 / 删除）。
+// 手指已经抬起时模组会一直等手指，FP_LEARN_TMO_MS 后发 PS_Cancel 收掉。
+// 学习期间没有抬指采样，长按锁屏顺延到学习结束（LOCK_HOLD_EVT 里的判断）。
+// 「6/9 次采集的模板算不算不完整」「最高阈值是多少」手册没写，要看真机：
+// 诊断模式下学习结果用 FP_DIAG_LEARN 上报（ack + 分数）。
+// 2026-12-13 关闭（用户决定）：真机上它在模组里留下一条等手指的长命令，
+// 被 GATE_CANCEL 掐断后传感器失效、只能按键恢复；发命令层的兜底
+// （fingerprint.c 的 s_ai_pending）已加但未经真机验证。代码保留，置 1 即恢复。
+#define FP_SELF_LEARN        0
+// 真机（2026-12-13，VER6）：模组答 0x32 要 600–820ms，800 正好切在分布中间，
+// 32 次里 15 次被当成没应答取消掉了。放到 1500。
+#define FP_LEARN_TMO_MS      1500
+#define FP_LEARN_CANCEL_TMO_MS 200
 static uint32_t s_fp_power_on_tick = 0;  // RTC tick when fp_power_on() called
 
 // Factory reset: deferred bond erase + system reset (after OK response sent)
@@ -277,7 +302,10 @@ static uint32_t s_search_substate_start = 0;
 #define FP_ENROLL_STORE_TMO_MS      1000
 #ifndef FP_USE_AUTO_IDENTIFY
 // Manual 3-step: each state does send+recv in one call to avoid UART FIFO overflow
-static uint8_t s_search_state = 0;   // 0=GET_IMAGE, 1=GEN_CHAR, 2=SEARCH
+static uint8_t s_search_state = 0;   // 0=GET_IMAGE, 1=GEN_CHAR, 2=SEARCH, 3=WAIT_LIFT, 4=LEARN
+#if FP_SELF_LEARN
+static uint16_t s_learn_page = 0;    // LEARN: the slot that just matched
+#endif
 #endif
 static uint32_t s_search_start_time = 0;
 static uint8_t s_wait_finger_lift = 0;  // Block new search until finger lifted
@@ -318,6 +346,7 @@ static uint8_t s_fp_notify_pending = 0;     // Has pending notification awaiting
 #define FP_DIAG_NO_MATCH     2   // 模组搜索未命中（ack 多为 0x09）
 #define FP_DIAG_NO_IMAGE     3   // 超时没搜成：ack=最后一次 GenChar 失败码（0x06 太乱 / 0x07 太小），0=没采到图
 #define FP_DIAG_NO_FINGER    4   // 传感器上电后没看到手指（一碰即走）
+#define FP_DIAG_LEARN        5   // 命中之后的自学习那一次 0x32：ack=模组确认码（0xFF=没应答），分数=模组这次给的
 #define FP_DIAG_TTL_TICKS    (60u * 1600u)
 static uint8_t  s_fp_diag = 0;
 static uint32_t s_fp_diag_start = 0;
@@ -1292,7 +1321,9 @@ static uint16_t LED_ProcessEvent(uint8_t task_id, uint16_t events)
         // 重试到 25s，s_search_active 全程为 1，顺延下去 pending 就活过了
         // gate —— GATE_CANCEL / gate 超时清掉 gate 标志的瞬间落到下面的
         // 正常分支，误发锁屏。直接往下走，由 in_gate 分支抑制并清 pending。
-        if(s_lock_pending && s_search_active && s_search_state < 3
+        // LEARN（state 4）同理：那几百毫秒里也没有抬指采样，结束时进 WAIT_LIFT
+        // 会重排本事件。
+        if(s_lock_pending && s_search_active && s_search_state != 3
            && s_pending_cmd == 0
            && !immurok_security_has_pending_auth()
            && !s_enroll_active)
@@ -1790,9 +1821,7 @@ void HidEmu_Init()
     // crosses VIH and no rising edge fires. Wake + IRQ on rising edge.
     ANTI_OPEN_SetMode(GPIO_ModeIN_Floating);
     ANTI_OPEN_SetITMode(GPIO_ITMode_RiseEdge);
-    PRINT_V("Tamper detect enabled (ANTI_OPEN rising edge)\n");
 #endif
-    PRINT_V("GPIO interrupts enabled\n");
 
 #if HAS_RGB_LED
     // 只注册任务，先不起闪 —— adv_led_color() 要读活跃槽，而它由
@@ -1847,6 +1876,8 @@ void HidEmu_Init()
 
         // Set the GAP Role Parameters
         GAPRole_SetParameter(GAPROLE_ADVERT_ENABLED, sizeof(uint8_t), &initial_advertising_enable);
+
+        s_fp_relaxed = (slot_meta_flags() & SLOT_META_FLAG_FP_RELAXED) ? 1 : 0;
 
         advertData[ADV_QC_FLAGS_IDX] = qc_done_read() ? 0x01 : 0x00;
         GAPRole_SetParameter(GAPROLE_ADVERT_DATA, sizeof(advertData), advertData);
@@ -2178,6 +2209,77 @@ static void fp_diag_report(uint8_t code, uint8_t ack, uint16_t slot, uint16_t sc
                        (uint8_t)score, (uint8_t)(score >> 8),
                        (uint8_t)ms, (uint8_t)(ms >> 8) };
     ImmurokService_SendResponse(buf, 8);
+}
+
+#if FP_SELF_LEARN
+// PS_AutoIdentify (0x32), 1:1 against `page`, final response only (param bit2).
+// The answer is [param][ID:2][score:2]; poll it with fp_try_parse_packet.
+static void fp_learn_send(uint16_t page)
+{
+    extern int fp_send_cmd(uint8_t cmd, const uint8_t *data, uint16_t len);
+    uint8_t p[5] = { FP_TARGET_SCORE_LEVEL, (uint8_t)(page >> 8), (uint8_t)page, 0x00, 0x04 };
+    fp_parser_reset();
+    fp_send_cmd(0x32, p, 5);
+}
+
+// Poll the answer to fp_learn_send(). *substate: 1 = waiting for 0x32,
+// 2 = it never answered (finger gone, module still waiting) and PS_Cancel is
+// out. Returns 0 = poll again, 1 = module answered (*ack / *score valid),
+// 2 = gave up. On 1 / 2 the caller resets *substate.
+static uint8_t fp_learn_poll(uint8_t *substate, uint32_t *start, uint8_t *ack, uint16_t *score)
+{
+    extern int fp_send_cmd(uint8_t cmd, const uint8_t *data, uint16_t len);
+    uint8_t r[5] = {0};
+    uint16_t rl = 5;
+    int ret = fp_try_parse_packet(ack, r, &rl);
+    WWDG_SetCounter(0);
+    if(ret == FP_ERR_TIMEOUT) {
+        uint32_t ms = immurok_ticks_to_ms(TMOS_GetSystemClock() - *start);
+        if(*substate == 1) {
+            if(ms < FP_LEARN_TMO_MS) return 0;
+            fp_parser_reset();
+            fp_send_cmd(0x30, NULL, 0);  // PS_Cancel
+            *substate = 2;
+            *start = TMOS_GetSystemClock();
+            return 0;
+        }
+        if(ms < FP_LEARN_CANCEL_TMO_MS) return 0;
+        return 2;
+    }
+    if(*substate != 1 || ret != FP_OK) return 2;
+    *score = (uint16_t)((r[3] << 8) | r[4]);
+    return 1;
+}
+#endif  // FP_SELF_LEARN
+
+// End an enrollment. Once the template is stored (s_enroll_stored) every exit
+// is a success: the reinforcement presses are optional.
+static void enroll_finish(void)
+{
+    uint8_t ok = s_enroll_stored;
+    uint8_t rsp[4] = { 0x11, FP_ENROLL_FAILED, 0, 0 };
+    if(ok) {
+        rsp[1] = FP_ENROLL_COMPLETE;
+        rsp[2] = FP_ENROLL_STEPS;
+        rsp[3] = FP_ENROLL_STEPS;
+    }
+    // No separate RSP_OK after COMPLETE — two notifications back-to-back
+    // overflow the GATT queue.
+    ImmurokService_SendResponse(rsp, 4);
+    s_enroll_active = 0;
+    s_enroll_substate = 0;
+    s_enroll_stored = 0;
+#if HAS_RGB_LED
+    if(ok) {
+        led_stop();
+        led_solid('B', 400);  // blue 0.25s
+    } else {
+        led_solid('R', LED_FLASH_TICKS);
+    }
+#elif HAS_FP_LED
+    fp_led_flash(ok ? FP_LED_BLUE : FP_LED_RED, 25, 1);
+#endif
+    fp_async_off_start();
 }
 
 uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
@@ -2716,12 +2818,10 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
                 // gated command is pending (KEY_SIGN, OTP, etc. don't need it)
                 if(s_pending_cmd == 0 && !immurok_security_has_pending_auth()) {
                     hidEmuSendCtrlKey();
-                    PRINT_V("CTRL sent (early wake)\n");
                 }
 
                 if(!fp_is_powered())
                 {
-                    PRINT_V("Waking FP module (async)...\n");
                     fp_power_on();
                     // 上一次搜索收尾走同步 fp_power_off()，不会取消 500ms 空闲
                     // 定时器（FP_POWER_OFF_EVT）。间隔 ~460ms 的连按里，它正好在
@@ -2740,9 +2840,7 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
                     // it from firing on a module that this search may power off.
                     tmos_stop_task(hidEmuTaskId, FP_WAKE_DONE_EVT);
                     if(immurok_security_has_pending_auth()) {
-                        PRINT_V("Starting FP auth...\n");
                     } else {
-                        PRINT_V("Test FP search...\n");
                     }
                     tmos_set_event(hidEmuTaskId, FP_AUTH_EVT);
                 }
@@ -2906,12 +3004,10 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
 #if HAS_R599S
             // R599S: DSP holds Touch IRQ in reset while VCC-MCU is on,
             // so GPIO touch interrupt won't fire. Start search immediately.
-            PRINT_V("FP ready, starting search (R599S)\n");
             tmos_set_event(hidEmuTaskId, FP_AUTH_EVT);
 #else
             // Wait for GPIO touch interrupt, then search.
             // Search timeout auto-retries (no GPIO wait between retries).
-            PRINT_V("FP ready, waiting for touch...\n");
 #endif
             return (events ^ FP_WAKE_DONE_EVT);
         }
@@ -2963,9 +3059,7 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
         fp_reset_power_timer();
 
         if(immurok_security_has_pending_auth()) {
-            PRINT_V("Starting FP auth...\n");
         } else {
-            PRINT_V("Test FP search...\n");
         }
 
 #ifndef FP_USE_AUTO_IDENTIFY
@@ -2974,7 +3068,6 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
         // FP_SEARCH_EVT case 0 substate 1 poll the parser for the response.
         // Guard: skip if search already active (race with concurrent FP_AUTH_EVT)
         if(s_search_active) {
-            PRINT_V("FP_WAKE_DONE: search already active, skip pipeline\n");
             return (events ^ FP_WAKE_DONE_EVT);
         }
         {
@@ -3027,7 +3120,6 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
 #ifdef FP_USE_AUTO_IDENTIFY
             PRINT_V("FP_AUTH_EVT: starting AutoIdentify search...\n");
 #else
-            PRINT_V("FP_AUTH_EVT: starting manual 3-step search...\n");
             s_search_state = 0;  // Start from GET_IMAGE
 #endif
             // Yield briefly to let TMOS process BLE events.
@@ -3079,6 +3171,7 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
         uint16_t raw_page_id = 0;
         uint16_t match_score = 0;
         int search_done = 0;  // 1 = search produced a final result
+        uint8_t learn = 0;    // 1 = accepted match with no gated command waiting → self-learn
 
 #ifdef FP_USE_AUTO_IDENTIFY
         // === PSAutoIdentify: single command, module handles entire pipeline ===
@@ -3605,6 +3698,35 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
                 return (events ^ FP_SEARCH_EVT);
             }
 
+#if FP_SELF_LEARN
+            case 4:  // LEARN: one PS_AutoIdentify on the matched slot, then WAIT_LIFT
+            {
+                if(s_search_substate == 0) {
+                    fp_learn_send(s_learn_page);
+                    s_search_substate = 1;
+                    s_search_substate_start = TMOS_GetSystemClock();
+                } else {
+                    uint16_t score = 0;
+                    uint8_t r = fp_learn_poll(&s_search_substate, &s_search_substate_start, &ack, &score);
+                    if(r != 0) {
+                        if(r != 1) ack = 0xFF;
+                        PRINT_V("FP learn: ack=0x%02X score=%d\n", ack, score);
+                        fp_diag_report(FP_DIAG_LEARN, ack, s_learn_page, score);
+                        s_search_substate = 0;
+                        s_search_state = 3;
+                        s_lift_confirm = 0;
+                        // The long-press window restarts here: nothing sampled
+                        // the finger while the module was busy.
+                        lock_hold_rearm(1);
+                        tmos_start_task(hidEmuTaskId, FP_SEARCH_EVT, 32);  // 20ms
+                        return (events ^ FP_SEARCH_EVT);
+                    }
+                }
+                tmos_start_task(hidEmuTaskId, FP_SEARCH_EVT, FP_SEARCH_POLL_TICKS);
+                return (events ^ FP_SEARCH_EVT);
+            }
+#endif
+
             default:
                 s_search_active = 0;
                 s_wait_finger_lift = 1;
@@ -3726,6 +3848,7 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
 #endif
                 s_gate_fail_count = 0;
                 PRINT("FP matched! raw_slot=%d, finger_id=%d, score=%d\n", raw_page_id, page_id, match_score);
+                learn = (s_pending_cmd == 0);
 
                 // Gate 场景的 LOCK_HOLD 抑制: pending_cmd / pending_auth 紧接着
                 // 会在 priority 1/2 分支被清零, 1s 后 LOCK_HOLD_EVT fire 时
@@ -3803,6 +3926,22 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
                         ImmurokService_SendResponse(rspBuf, 1);
                         s_factory_reset_pending = 1;
                         tmos_start_task(hidEmuTaskId, FP_POWER_OFF_EVT, 320);  // 200ms
+                        break;
+                    }
+                    case IMMUROK_CMD_FP_TUNE:
+                    {
+                        uint8_t on = s_pending_payload[0];
+                        uint8_t f = slot_meta_flags();
+                        f = on ? (f | SLOT_META_FLAG_FP_RELAXED)
+                               : (uint8_t)(f & ~SLOT_META_FLAG_FP_RELAXED);
+                        if(slot_meta_set_flags(f) == 0) {
+                            s_fp_relaxed = on;
+                            rspBuf[0] = IMMUROK_RSP_OK;
+                        } else {
+                            rspBuf[0] = SEC_ERR_INTERNAL;
+                        }
+                        PRINT("FP_TUNE relaxed=%d rsp=0x%02X\n", on, rspBuf[0]);
+                        ImmurokService_SendResponse(rspBuf, 1);
                         break;
                     }
                     case IMMUROK_CMD_KEY_DELETE:
@@ -3950,14 +4089,12 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
                     uint8_t rspBuf[1];
                     rspBuf[0] = SEC_OK;
                     ImmurokService_SendResponse(rspBuf, 1);
-                    PRINT_V("Auth OK response sent (AUTH cooldown set)\n");
                     immurok_security_auth_cancel();
                 }
                 // Priority 3: Proactive match - send signed 0x21 notification
                 // （诊断模式下不发：结果已经由 fp_diag_report 报过，这次触摸不解锁）
                 else if(!fp_diag_active())
                 {
-                    PRINT_V("FP match OK (no pending auth) - sending signed notify\n");
 
                     // Build signed notification: [0x21][page_id:2B][hmac:8B] = 11 bytes
                     int notify_len = immurok_security_sign_fp_match(page_id, s_fp_notify_data);
@@ -3974,7 +4111,6 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
                     ImmurokService_SendResponse(s_fp_notify_data, s_fp_notify_len);
                     s_fp_notify_pending = 1;
                     s_fp_notify_start_time = TMOS_GetSystemClock();
-                    PRINT_V("FP notify sent (%d bytes), pending ACK\n", s_fp_notify_len);
                 }
             }
             else
@@ -4081,6 +4217,15 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
         // Match success + module still on → poll GET_IMAGE for finger lift
         if(ack == 0x00 && fp_is_powered()) {
             s_search_state = 3;
+#if FP_SELF_LEARN
+            if(learn) {
+                s_learn_page = raw_page_id;
+                s_search_state = 4;
+                s_search_substate = 0;
+            }
+#else
+            (void)learn;
+#endif
             s_lift_confirm = 0;
             s_wait_finger_lift = 0;
             s_wait_lift_no_match = 0;  // match path: no soft cap
@@ -4174,7 +4319,8 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
         extern int fp_recv_ack(uint8_t *ack, uint8_t *data, uint16_t *len, uint32_t timeout_ms);
         extern void uart_flush(void);
 
-        #define ENROLL_TOTAL  FP_ENROLL_CAPTURES
+        #define ENROLL_TOTAL  FP_ENROLL_CAPTURES   // captures merged into the template
+        #define ENROLL_STEPS  FP_ENROLL_STEPS      // presses reported to the host (template + reinforcement)
         #define ENROLL_TIMEOUT_MS  20000   // 20s per-step timeout (waiting for finger)
         // (mode 1) max consecutive 0x28 overlap rejects on one slice before we
         // accept it anyway, so a finger that can't yield a new area can't deadlock.
@@ -4247,10 +4393,11 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
             rspBuf[0] = 0x11;
             rspBuf[1] = finger_on ? FP_ENROLL_LIFT_FINGER : FP_ENROLL_WAITING;
             rspBuf[2] = 0;
-            rspBuf[3] = ENROLL_TOTAL;
+            rspBuf[3] = ENROLL_STEPS;
             ImmurokService_SendResponse(rspBuf, 4);
 
             s_enroll_capture = 0;
+            s_enroll_stored = 0;
             s_enroll_overlap_retries = 0;
             s_enroll_step = finger_on ? 3 : 1;
             s_enroll_start = TMOS_GetSystemClock();
@@ -4275,7 +4422,7 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
             if(now - s_ka_last_tick > 4800) {  // ~3s in 625µs ticks
                 s_ka_last_tick = now;
                 uint8_t ka[4] = { 0x11, FP_ENROLL_WAITING,
-                                  s_enroll_capture, ENROLL_TOTAL };
+                                  s_enroll_capture, ENROLL_STEPS };
                 ImmurokService_SendResponse(ka, 4);
             }
             if(s_enroll_substate == 0) {
@@ -4306,7 +4453,6 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
 
             if(ret == FP_OK && ack == FP_ACK_SUCCESS) {
                 // Finger detected, image captured → generate feature
-                PRINT_V("ENROLL_EVT: image captured (capture %d/%d)\n", s_enroll_capture + 1, ENROLL_TOTAL);
                 s_enroll_step = 2;
                 s_enroll_substate = 0;
                 tmos_start_task(hidEmuTaskId, FP_ENROLL_EVT, 80);  // 50ms yield for BLE
@@ -4320,19 +4466,7 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
                 uint32_t elapsed = immurok_ticks_to_ms(TMOS_GetSystemClock() - s_enroll_start);
                 if(elapsed > ENROLL_TIMEOUT_MS) {
                     PRINT("ENROLL_EVT: timeout waiting for finger (%dms)\n", (int)elapsed);
-                    rspBuf[0] = 0x11;
-                    rspBuf[1] = FP_ENROLL_FAILED;
-                    rspBuf[2] = 0;
-                    rspBuf[3] = 0;
-                    ImmurokService_SendResponse(rspBuf, 4);
-                    s_enroll_active = 0;
-                    s_enroll_substate = 0;
-#if HAS_RGB_LED
-                    led_solid('R', LED_FLASH_TICKS);
-#elif HAS_FP_LED
-                    fp_led_flash(FP_LED_RED, 25, 1);
-#endif
-                    fp_async_off_start();
+                    enroll_finish();
                     return (events ^ FP_ENROLL_EVT);
                 }
                 tmos_start_task(hidEmuTaskId, FP_ENROLL_EVT, 320);  // retry 200ms
@@ -4387,7 +4521,7 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
                     rspBuf[0] = 0x11;
                     rspBuf[1] = FP_ENROLL_OVERLAP;
                     rspBuf[2] = s_enroll_capture;
-                    rspBuf[3] = ENROLL_TOTAL;
+                    rspBuf[3] = ENROLL_STEPS;
                     ImmurokService_SendResponse(rspBuf, 4);
                     s_enroll_step = 3;  // wait for lift, then recapture same slice
                     s_enroll_substate = 0;
@@ -4399,23 +4533,23 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
             if(accept) {
                 s_enroll_overlap_retries = 0;
                 s_enroll_capture++;
-                PRINT_V("ENROLL_EVT: GenChar OK (capture %d/%d)\n", s_enroll_capture, ENROLL_TOTAL);
 
                 // Notify host: CAPTURED
                 rspBuf[0] = 0x11;
                 rspBuf[1] = FP_ENROLL_CAPTURED;
                 rspBuf[2] = s_enroll_capture;
-                rspBuf[3] = ENROLL_TOTAL;
+                rspBuf[3] = ENROLL_STEPS;
                 ImmurokService_SendResponse(rspBuf, 4);
 
-                // The last capture is "back to center" and overlaps capture 1
-                // by design: drop area control for it, restore right after.
-                // If the write fails the 0x28 soft-retry path still applies.
-                if(s_enroll_capture == ENROLL_TOTAL - 1) {
-                    fp_set_enroll_mode(FP_ENROLL_LAST_MODE);
-                    WWDG_SetCounter(0);
-                } else if(s_enroll_capture == ENROLL_TOTAL) {
+                // The captures after the spread ones are "press the way you
+                // normally unlock" and overlap each other by design: drop area
+                // control for them, restore after the last one. If the write
+                // fails the 0x28 soft-retry path still applies.
+                if(s_enroll_capture == ENROLL_TOTAL) {
                     fp_set_enroll_mode(FP_ENROLL_LOGIC_MODE);
+                    WWDG_SetCounter(0);
+                } else if(fp_policy_enroll_mode(s_enroll_capture + 1) != fp_policy_enroll_mode(s_enroll_capture)) {
+                    fp_set_enroll_mode(fp_policy_enroll_mode(s_enroll_capture + 1));
                     WWDG_SetCounter(0);
                 }
 
@@ -4442,9 +4576,17 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
                 }
             }
             else if(ret == FP_OK && (ack == FP_ACK_IMAGE_SMALL || ack == FP_ACK_IMAGE_MESS)) {
-                // Bad quality — brief red flash, re-capture same buffer
+                // Bad quality — brief red flash, re-capture same buffer.
+                // Tell the host which kind so it can say what to change
+                // (too far out on an edge press vs. smudged image). Hosts that
+                // don't know these codes treat them as WAITING.
                 PRINT("ENROLL_EVT: GenChar quality fail ack=0x%02X, retrying capture %d\n",
                       ack, s_enroll_capture + 1);
+                rspBuf[0] = 0x11;
+                rspBuf[1] = (ack == FP_ACK_IMAGE_SMALL) ? FP_ENROLL_IMAGE_SMALL : FP_ENROLL_IMAGE_MESSY;
+                rspBuf[2] = s_enroll_capture;
+                rspBuf[3] = ENROLL_STEPS;
+                ImmurokService_SendResponse(rspBuf, 4);
 #if HAS_RGB_LED
                 led_solid('R', LED_FLASH_TICKS);
 #elif HAS_FP_LED
@@ -4457,19 +4599,7 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
             else {
                 // Fatal error
                 PRINT("ENROLL_EVT: GenChar fatal error ret=%d ack=0x%02X\n", ret, ack);
-                rspBuf[0] = 0x11;
-                rspBuf[1] = FP_ENROLL_FAILED;
-                rspBuf[2] = 0;
-                rspBuf[3] = 0;
-                ImmurokService_SendResponse(rspBuf, 4);
-                s_enroll_active = 0;
-                s_enroll_substate = 0;
-#if HAS_RGB_LED
-                led_solid('R', LED_FLASH_TICKS);
-#elif HAS_FP_LED
-                fp_led_flash(FP_LED_RED, 25, 1);
-#endif
-                fp_async_off_start();
+                enroll_finish();
                 return (events ^ FP_ENROLL_EVT);
             }
             break;
@@ -4501,11 +4631,10 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
 
             if(ret == FP_OK && ack == FP_ACK_NO_FINGER) {
                 // Finger lifted
-                PRINT_V("ENROLL_EVT: finger lifted (capture %d/%d)\n", s_enroll_capture, ENROLL_TOTAL);
                 rspBuf[0] = 0x11;
                 rspBuf[1] = FP_ENROLL_LIFT_FINGER;
                 rspBuf[2] = s_enroll_capture;
-                rspBuf[3] = ENROLL_TOTAL;
+                rspBuf[3] = ENROLL_STEPS;
                 ImmurokService_SendResponse(rspBuf, 4);
 #if HAS_RGB_LED
                 led_blink_start_ex('G', 320, 320);  // resume fast green blink
@@ -4522,19 +4651,7 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
                 uint32_t elapsed = immurok_ticks_to_ms(TMOS_GetSystemClock() - s_enroll_start);
                 if(elapsed > ENROLL_TIMEOUT_MS) {
                     PRINT("ENROLL_EVT: timeout waiting for finger lift (%dms)\n", (int)elapsed);
-                    rspBuf[0] = 0x11;
-                    rspBuf[1] = FP_ENROLL_FAILED;
-                    rspBuf[2] = 0;
-                    rspBuf[3] = 0;
-                    ImmurokService_SendResponse(rspBuf, 4);
-                    s_enroll_active = 0;
-                    s_enroll_substate = 0;
-#if HAS_RGB_LED
-                    led_solid('R', LED_FLASH_TICKS);
-#elif HAS_FP_LED
-                    fp_led_flash(FP_LED_RED, 25, 1);
-#endif
-                    fp_async_off_start();
+                    enroll_finish();
                     return (events ^ FP_ENROLL_EVT);
                 }
                 tmos_start_task(hidEmuTaskId, FP_ENROLL_EVT, 320);  // retry 200ms
@@ -4544,19 +4661,7 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
                 uint32_t elapsed = immurok_ticks_to_ms(TMOS_GetSystemClock() - s_enroll_start);
                 if(elapsed > ENROLL_TIMEOUT_MS) {
                     PRINT("ENROLL_EVT: comm error timeout (%dms)\n", (int)elapsed);
-                    rspBuf[0] = 0x11;
-                    rspBuf[1] = FP_ENROLL_FAILED;
-                    rspBuf[2] = 0;
-                    rspBuf[3] = 0;
-                    ImmurokService_SendResponse(rspBuf, 4);
-                    s_enroll_active = 0;
-                    s_enroll_substate = 0;
-#if HAS_RGB_LED
-                    led_solid('R', LED_FLASH_TICKS);
-#elif HAS_FP_LED
-                    fp_led_flash(FP_LED_RED, 25, 1);
-#endif
-                    fp_async_off_start();
+                    enroll_finish();
                     return (events ^ FP_ENROLL_EVT);
                 }
                 PRINT("ENROLL_EVT: finger lift poll error ret=%d ack=0x%02X, retrying\n", ret, ack);
@@ -4568,13 +4673,8 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
         case 4: {
             // ── REG_MODEL (0x05): merge all captured features ──
             if(s_enroll_substate == 0) {
-                PRINT_V("ENROLL_EVT: merging %d captures\n", ENROLL_TOTAL);
-                rspBuf[0] = 0x11;
-                rspBuf[1] = FP_ENROLL_PROCESSING;
-                rspBuf[2] = ENROLL_TOTAL;
-                rspBuf[3] = ENROLL_TOTAL;
-                ImmurokService_SendResponse(rspBuf, 4);
-
+                // No PROCESSING notification: the presses go on after the
+                // merge (reinforcement), the host already has CAPTURED 9/12.
                 fp_parser_reset();
                 fp_send_cmd(0x05, NULL, 0);
                 s_enroll_substate = 1;
@@ -4597,26 +4697,13 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
             }
 
             if(ret == FP_OK && ack == FP_ACK_SUCCESS) {
-                PRINT_V("ENROLL_EVT: RegModel OK\n");
                 s_enroll_step = 5;
                 s_enroll_substate = 0;
                 tmos_start_task(hidEmuTaskId, FP_ENROLL_EVT, 80);  // 50ms yield for BLE
             }
             else {
                 PRINT("ENROLL_EVT: RegModel failed ret=%d ack=0x%02X\n", ret, ack);
-                rspBuf[0] = 0x11;
-                rspBuf[1] = FP_ENROLL_FAILED;
-                rspBuf[2] = 0;
-                rspBuf[3] = 0;
-                ImmurokService_SendResponse(rspBuf, 4);
-                s_enroll_active = 0;
-                s_enroll_substate = 0;
-#if HAS_RGB_LED
-                led_solid('R', LED_FLASH_TICKS);
-#elif HAS_FP_LED
-                fp_led_flash(FP_LED_RED, 25, 1);
-#endif
-                fp_async_off_start();
+                enroll_finish();
                 return (events ^ FP_ENROLL_EVT);
             }
             break;
@@ -4653,42 +4740,16 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
             }
 
             if(ret == FP_OK && ack == FP_ACK_SUCCESS) {
-                PRINT("ENROLL_EVT: SUCCESS (slot %d)\n", FP_SLOT(s_enroll_page_id));
-#if HAS_RGB_LED
-                led_stop();
-                led_solid('B', 400);  // blue 0.25s
-#elif HAS_FP_LED
-                fp_led_flash(FP_LED_BLUE, 25, 1);
-#endif
-                // Update bitmap BEFORE sending COMPLETE — daemon queries
-                // FP_LIST immediately after receiving COMPLETE notification
+                PRINT("ENROLL_EVT: stored (slot %d)\n", FP_SLOT(s_enroll_page_id));
+                // Update the bitmap before COMPLETE goes out — the host
+                // queries FP_LIST right after it.
                 fp_get_fingerprint_bitmap(&g_cached_fp_bitmap);
-                rspBuf[0] = 0x11;
-                rspBuf[1] = FP_ENROLL_COMPLETE;
-                rspBuf[2] = ENROLL_TOTAL;
-                rspBuf[3] = ENROLL_TOTAL;
-                ImmurokService_SendResponse(rspBuf, 4);
-                // No separate RSP_OK needed — COMPLETE notification is sufficient.
-                // Sending two notifications back-to-back overflows the GATT queue.
-                s_enroll_active = 0;
-                s_enroll_substate = 0;
-                fp_async_off_start();
+                s_enroll_stored = 1;
+                enroll_finish();
             }
             else {
                 PRINT("ENROLL_EVT: StoreChar failed ret=%d ack=0x%02X\n", ret, ack);
-                rspBuf[0] = 0x11;
-                rspBuf[1] = FP_ENROLL_FAILED;
-                rspBuf[2] = 0;
-                rspBuf[3] = 0;
-                ImmurokService_SendResponse(rspBuf, 4);
-                s_enroll_active = 0;
-                s_enroll_substate = 0;
-#if HAS_RGB_LED
-                led_solid('R', LED_FLASH_TICKS);
-#elif HAS_FP_LED
-                fp_led_flash(FP_LED_RED, 25, 1);
-#endif
-                fp_async_off_start();
+                enroll_finish();
             }
             break;
         }
@@ -5166,7 +5227,6 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
                     rspBuf[0] = IMMUROK_CMD_PAIR_INIT;
                     immurok_security_pair_get_pubkey(&rspBuf[1]);
                     ImmurokService_SendResponse(rspBuf, 34);
-                    PRINT_V("ECDH PAIR_INIT response sent\n");
                 } else {
                     rspBuf[0] = IMMUROK_CMD_PAIR_INIT;
                     rspBuf[1] = SEC_ERR_INTERNAL;
@@ -5191,7 +5251,6 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
                       s_ble_connected, s_conn_timeout * 10);
                 if(cs_ret == 0) {
                     rspBuf[1] = SEC_OK;
-                    PRINT_V("ECDH PAIR_CONFIRM response sent (success)\n");
                 } else {
                     rspBuf[1] = SEC_ERR_INTERNAL;
                     PRINT("ECDH PAIR_CONFIRM response sent (failed)\n");
@@ -5307,7 +5366,6 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
 
             if(memcmp(computed, s_ota_sec.header.fw_sha256, 32) == 0)
             {
-                PRINT_V("OTA verify: flash SHA256 OK\n");
 
                 // 2. ECDSA P-256 over SHA256(header[0:0x40]). uECC reads the
                 //    hash/pubkey/sig as big-endian (LITTLE_ENDIAN=0), matching
@@ -5339,7 +5397,6 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
 
                 if(vr == 1)
                 {
-                    PRINT_V("OTA verify: ECDSA OK\n");
                     // 3. Anti-rollback: reject SVN below the persisted floor
                     //    (floor was read before the ECC verify, above).
                     if(s_ota_sec.header.sec_version >= floor)
@@ -5462,7 +5519,6 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
 
         if(s_ota_erase_count >= s_ota_erase_blocks)
         {
-            PRINT_V("OTA ERASE complete\n");
             OTA_IAP_SendStatus(SUCCESS);
             return (events ^ OTA_FLASH_ERASE_EVT);
         }
@@ -5507,7 +5563,6 @@ static void hidEmu_ProcessTMOSMsg(tmos_event_hdr_t *pMsg)
         }
         return;
     }
-    PRINT_V("msg%02X\n", pMsg->event);
 }
 
 /*********************************************************************
@@ -5688,7 +5743,6 @@ static void hidEmuStateCB(gapRole_States_t newState, gapRoleEvent_t *pEvent)
         case GAPROLE_CONNECTED_ADV:
             if(pEvent->gap.opcode == GAP_MAKE_DISCOVERABLE_DONE_EVENT)
             {
-                PRINT_V("Connected Advertising..\n");
             }
             break;
 
@@ -5990,6 +6044,7 @@ static fp_gate_cat_t fp_gate_cat_for_cmd(uint8_t cmd)
     case IMMUROK_CMD_AUTH_REQUEST: return FP_CAT_AUTH;
     case IMMUROK_CMD_ENROLL_START:
     case IMMUROK_CMD_DELETE_FP:
+    case IMMUROK_CMD_FP_TUNE:
     case IMMUROK_CMD_FACTORY_RESET: return FP_CAT_ADMIN;
     default: return FP_CAT_KEYSTORE;
     }
@@ -6369,6 +6424,28 @@ static void HidEmu_ImmurokCommandCB(uint16_t connHandle, uint8_t *pData, uint8_t
         s_fp_diag = pData[2] ? 1 : 0;
         s_fp_diag_start = TMOS_GetSystemClock();
         rspBuf[0] = IMMUROK_RSP_OK;
+        break;
+
+    case IMMUROK_CMD_FP_TUNE:
+        // Payload: [op:1]。0xFF 查询；0 / 1 关 / 开，过指纹门后落盘。
+        // 降低门槛是降安全余量的操作，必须由已登记的指纹确认；没有认证指纹
+        // 能过门时直接拒（那时也没有什么可放宽的）。
+        if(payloadLen < 1) {
+            rspBuf[0] = IMMUROK_RSP_INVALID_PARAM;
+        } else if(pData[2] == 0xFF) {
+            rspBuf[0] = IMMUROK_RSP_OK;
+            rspBuf[1] = s_fp_relaxed;
+            rspLen = 2;
+        } else if(pData[2] > 1 || !fp_policy_gate_required(fp_user_bitmap())) {
+            rspBuf[0] = IMMUROK_RSP_INVALID_PARAM;
+        } else {
+            s_pending_cmd = IMMUROK_CMD_FP_TUNE;
+            s_pending_cmd_start = TMOS_GetSystemClock();
+            s_pending_payload[0] = pData[2];
+            s_pending_payload_len = 1;
+            fp_gate_enter();
+            rspBuf[0] = IMMUROK_RSP_WAIT_FP;
+        }
         break;
 
     case IMMUROK_CMD_FP_LIST:
@@ -6896,7 +6973,6 @@ static void HidEmu_ImmurokCommandCB(uint16_t connHandle, uint8_t *pData, uint8_t
         {
             s_fp_notify_pending = 0;
             tmos_stop_task(hidEmuTaskId, FP_NOTIFY_RETRY_EVT);
-            PRINT_V("  Notify retry cancelled (ACK OK)\n");
         }
         rspBuf[0] = IMMUROK_RSP_OK;
         break;
@@ -7648,7 +7724,6 @@ static void OTA_IAP_DataDeal(void)
             uint32_t block_num = (uint32_t)(s_ota_iap_data.erase.block_num[0]);
             block_num |= ((uint32_t)(s_ota_iap_data.erase.block_num[1]) << 8);
 
-            PRINT_V("OTA ERASE: addr=%08x blocks=%d\n", (int)addr, (int)block_num);
 
             // Verify address range. block_num==0 must be rejected explicitly:
             // the old (block_num-1) form underflowed to 0xFFFFFFFF and the
@@ -7716,7 +7791,6 @@ static void OTA_IAP_DataDeal(void)
             addr = addr * 16;
             addr += IMAGE_B_START_ADD;
 
-            PRINT_V("OTA VERIFY: addr=%08x len=%d\n", (int)addr, (int)len);
 
             // Same OOB-read defence as PROM: caller-controlled len can drive
             // FLASH_ROM_VERIFY past verify.buf (243B) into adjacent BSS.
@@ -7828,7 +7902,6 @@ static void OTA_IAP_DataDeal(void)
  */
 static void OTA_IAPReadDataComplete(uint8_t paramID)
 {
-    PRINT_V("OTA read complete\n");
 }
 
 /*********************************************************************

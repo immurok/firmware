@@ -27,11 +27,21 @@
 // 双主机切换指纹：page_id 5 只做主机切换，绝不参与认证 ——
 // 否则触摸解锁会误切主机。见 spec §7。
 #define FP_SWITCH_SLOT          5
-// Captures 1..5 cover five distinct areas (center, left, right, fingertip,
-// wrist) under mode 1. Capture 6 is "back to center": it overlaps capture 1 on
-// purpose, so the enroll SM switches the module to FP_ENROLL_LAST_MODE for
-// that one capture (see hidkbd.c FP_ENROLL_EVT).
-#define FP_ENROLL_CAPTURES      6       // Captures per enrollment (5 spread + 1 center repeat)
+// 登记一共 FP_ENROLL_STEPS（9）次按压，分两段（1.9.6）：
+//   1..5   正中，然后左/右/指尖/手腕方向各偏一点
+//   6..9   四个斜向各偏一点（引导在 App 里；固件只管「与上一次不同」）
+//          1..9 都在模组 mode 1 下采：与上一次重叠太多回 0x28，App 提示换
+//          位置重按。模组只做「和上一次是不是同一块」这一个判断，给不出
+//          「这一帧是不是边缘」；压得太靠外时提特征会回 0x07（面积太小），
+//          图像太乱回 0x06，这两种都通知 App 提示重按（FP_ENROLL_IMAGE_*）。
+// 第 9 次之后合并、存储、完成。曾经有过第 10..12 步（模板存好后用一站式验证
+// PS_AutoIdentify 再按三次，指望模组自学习补模板），2026-12-13 去掉：补没补
+// 固件无从得知，而那条命令会让模组一直等手指、期间不理别的命令，被打断后
+// 传感器失效。固件里不再有任何地方发 0x32（FP_SELF_LEARN=0）。
+// 通知里的 total 报 FP_ENROLL_STEPS，App 据此选引导文案（旧固件报 6）。
+#define FP_ENROLL_SPREAD        9       // 要求每次换位置的采集次数（mode 1）
+#define FP_ENROLL_CAPTURES      9       // 合并进模板的采集次数
+#define FP_ENROLL_STEPS         FP_ENROLL_CAPTURES
 
 // R559S enrollment logic mode (system register 3, via PS_WriteReg 0x0E):
 //   0 = no area control (factory default)
@@ -41,7 +51,7 @@
 // broad coverage lowers single-tap FRR for our variable-pose handheld device
 // AND hardens against thin-template false-accept. See enroll-mode1 design doc.
 #define FP_ENROLL_LOGIC_MODE    1
-#define FP_ENROLL_LAST_MODE     0       // final capture: no area control
+#define FP_ENROLL_LAST_MODE     0       // captures after the spread ones: no area control
 
 // Mapping: user finger_id ↔ physical slot (identity)
 #define FP_SLOT(fid)            (fid)
@@ -106,6 +116,8 @@ typedef enum {
     FP_ENROLL_COMPLETE = 4,     // Enrollment complete
     FP_ENROLL_ADJUST = 5,       // (legacy dual-slot, unused) Adjust finger angle
     FP_ENROLL_OVERLAP = 6,      // (mode 1) too much overlap — shift finger, re-press
+    FP_ENROLL_IMAGE_SMALL = 7,  // GenChar 0x07: too little contact area — re-press (1.9.6+)
+    FP_ENROLL_IMAGE_MESSY = 8,  // GenChar 0x06: image too messy — re-press (1.9.6+)
     FP_ENROLL_FAILED = 0xFF,    // Enrollment failed; byte[2] = fp_enroll_fail_reason
 } fp_enroll_event_t;
 
@@ -370,6 +382,8 @@ int fp_sleep(void);
  * @return FP_OK on success, FP_ERR_* on failure
  */
 int fp_set_score_level(uint8_t level);
+// 最近一次从模组读回的 ScoreLevel（0 = 没读到）。放宽分数门槛前要确认它是 5。
+uint8_t fp_score_level(void);
 
 /**
  * Set enrollment logic mode (system register 3, via PS_WriteReg).

@@ -27,6 +27,12 @@ void    slot_meta_reset(void);
 void slot_mac_derive(const uint8_t factory_mac[6], uint8_t slot,
                      uint8_t gen, uint8_t out[6]);
 
+/* 设备级开关位（reserved[0]，1.9.6）。空白/损坏页读回 0；factory reset 擦页
+ * 即全部回到默认。写入会重写 0x6300 页，值没变时不写。 */
+#define SLOT_META_FLAG_FP_RELAXED  0x01   /* 指纹分数门槛放宽（「提高识别度」） */
+uint8_t slot_meta_flags(void);
+int     slot_meta_set_flags(uint8_t flags);
+
 int slot_meta_set_peer(uint8_t slot, uint8_t addr_type, const uint8_t addr[6]);
 int slot_meta_get_peer(uint8_t slot, uint8_t *addr_type, uint8_t addr[6]);
 

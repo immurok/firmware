@@ -19,7 +19,8 @@ typedef struct __attribute__((aligned(4))) {
     uint8_t  peer_valid[2];
     uint8_t  peer_type[2];
     uint8_t  peer_addr[2][6];
-    uint8_t  reserved[6];
+    uint8_t  flags;             /* SLOT_META_FLAG_*；旧页这里是 0 */
+    uint8_t  reserved[5];
     uint32_t checksum;
 } slot_meta_page_t;
 
@@ -74,6 +75,22 @@ int slot_meta_bump_gen(uint8_t slot)
     slot_meta_page_t p;
     meta_load(&p);
     p.gen[idx]++;
+    return meta_store(&p);
+}
+
+uint8_t slot_meta_flags(void)
+{
+    slot_meta_page_t p;
+    meta_load(&p);
+    return p.flags;
+}
+
+int slot_meta_set_flags(uint8_t flags)
+{
+    slot_meta_page_t p;
+    meta_load(&p);
+    if (p.flags == flags) return 0;     /* 无变化,不写 */
+    p.flags = flags;
     return meta_store(&p);
 }
 
