@@ -32,7 +32,7 @@ final class Link: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         cond.lock(); defer { cond.unlock() }
         while !ready && error == nil { if !cond.wait(until: end) { break } }
         if let e = error { throw Failure(e) }
-        if !ready { throw Failure("30 秒内没连上设备：确认设备已连到这台 Mac，并允许终端使用蓝牙") }
+        if !ready { throw Failure("Could not connect within 30 s. Check that the device is connected to this Mac and that your terminal is allowed to use Bluetooth") }
     }
 
     private func fail(_ m: String) { cond.lock(); if error == nil { error = m }; cond.broadcast(); cond.unlock() }
@@ -41,39 +41,39 @@ final class Link: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         switch c.state {
         case .poweredOn:
             let found = c.retrieveConnectedPeripherals(withServices: [Link.service])
-            guard let p = found.first else { return fail("没找到已连接的 immurok 设备") }
-            if found.count > 1 { return fail("同时连着 \(found.count) 台 immurok，请只留一台") }
+            guard let p = found.first else { return fail("No connected immurok device found") }
+            if found.count > 1 { return fail("\(found.count) immurok devices are connected. Leave only one connected") }
             dev = p; p.delegate = self; c.connect(p)
-        case .unauthorized: fail("终端没有蓝牙权限：系统设置 → 隐私与安全性 → 蓝牙")
-        case .poweredOff: fail("蓝牙已关闭")
-        case .unsupported: fail("这台电脑不支持蓝牙")
+        case .unauthorized: fail("Your terminal has no Bluetooth permission. See System Settings > Privacy & Security > Bluetooth")
+        case .poweredOff: fail("Bluetooth is off")
+        case .unsupported: fail("This computer does not support Bluetooth LE")
         default: break
         }
     }
     func centralManager(_ c: CBCentralManager, didConnect p: CBPeripheral) { p.discoverServices([Link.service]) }
     func centralManager(_ c: CBCentralManager, didFailToConnect p: CBPeripheral, error e: Error?) {
-        fail("连接失败：\(e?.localizedDescription ?? "?")")
+        fail("Connection failed: \(e?.localizedDescription ?? "?")")
     }
     func centralManager(_ c: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error e: Error?) {
-        fail("设备断开：\(e?.localizedDescription ?? "?")")
+        fail("Device disconnected: \(e?.localizedDescription ?? "?")")
     }
     func peripheral(_ p: CBPeripheral, didDiscoverServices e: Error?) {
-        guard let s = p.services?.first(where: { $0.uuid == Link.service }) else { return fail("设备上没有 immurok 服务") }
+        guard let s = p.services?.first(where: { $0.uuid == Link.service }) else { return fail("The immurok service was not found on the device") }
         p.discoverCharacteristics([Link.cmdUUID, Link.rspUUID], for: s)
     }
     func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor s: CBService, error e: Error?) {
         cmdChar = s.characteristics?.first { $0.uuid == Link.cmdUUID }
         guard cmdChar != nil, let rsp = s.characteristics?.first(where: { $0.uuid == Link.rspUUID }) else {
-            return fail("缺少命令或应答特征")
+            return fail("The command or response characteristic is missing")
         }
         p.setNotifyValue(true, for: rsp)
     }
     func peripheral(_ p: CBPeripheral, didUpdateNotificationStateFor c: CBCharacteristic, error e: Error?) {
-        if let e { return fail("订阅失败：\(e.localizedDescription)") }
+        if let e { return fail("Subscribing to notifications failed: \(e.localizedDescription)") }
         cond.lock(); ready = c.isNotifying; cond.broadcast(); cond.unlock()
     }
     func peripheral(_ p: CBPeripheral, didWriteValueFor c: CBCharacteristic, error e: Error?) {
-        if let e { fail("写命令失败：\(e.localizedDescription)") }
+        if let e { fail("Writing the command failed: \(e.localizedDescription)") }
     }
     func peripheral(_ p: CBPeripheral, didUpdateValueFor c: CBCharacteristic, error e: Error?) {
         guard c.uuid == Link.rspUUID, let v = c.value, !v.isEmpty else { return }
@@ -113,7 +113,7 @@ final class Link: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
             if accept(f) { return f }
             skipped.append(f)
         }
-        throw Failure("命令 0x\(hex([cmd])) \(Int(timeout)) 秒没有应答")
+        throw Failure("No response to command 0x\(hex([cmd])) within \(Int(timeout)) s")
     }
 }
 
@@ -136,15 +136,15 @@ func status() throws -> Status {
 func revoke() throws {
     var s: [[UInt8]] = []
     let r = try link.ask(0x35, skipped: &s) { $0 == [0x35, 0x00] || $0 == [0xFD] || $0 == [0xFF] }
-    if r == [0xFF] { throw Failure("设备不认识 0x35（固件早于 1.9.7）") }
-    if r == [0xFD] { throw Failure("设备忙，没有撤销") }
+    if r == [0xFF] { throw Failure("The device does not know command 0x35 (firmware older than 1.9.7)") }
+    if r == [0xFD] { throw Failure("The device is busy, nothing was revoked") }
 }
 
 /// 发 AUTH_REQUEST。[0x11] 之前就冒出 [0x00] 说明没有新触摸也放行了。
 func request() throws {
     var s: [[UInt8]] = []
     _ = try link.ask(0x33, skipped: &s) { $0 == WAIT_FP }
-    if s.contains(OK) { throw Failure("请求刚发出就通过了") }
+    if s.contains(OK) { throw Failure("The request passed as soon as it was sent") }
 }
 
 func cancel() throws {
@@ -163,10 +163,10 @@ func waitMatch(_ seconds: Double = 26) throws {
     let end = Date().addingTimeInterval(seconds)
     while let f = try link.next(until: end) {
         if f == OK { return }
-        if f == NO_MATCH { print("      没认出，抬起来再摸一次") }
+        if f == NO_MATCH { print("      Not recognised. Lift your finger and touch again") }
         if f == TIMEOUT { break }
     }
-    throw Failure("没等到指纹通过（超时，或连续 3 次没认出）")
+    throw Failure("No fingerprint match (timed out, or not recognised 3 times)")
 }
 
 /// seconds 内收到的认证结果（通过 / 没认出 / 超时）。
@@ -179,12 +179,12 @@ func results(for seconds: Double) throws -> [[UInt8]] {
 
 // MARK: - 操作提示
 
-func say(_ s: String) { print("   \u{1B}[1;33m☞ \(s)\u{1B}[0m") }
+func say(_ s: String) { print("   \u{1B}[1;33m> \(s)\u{1B}[0m") }
 func info(_ s: String) { print("      \(s)") }
 func enter(_ s: String) throws {
     tcflush(STDIN_FILENO, TCIFLUSH)      // 普通触摸可能让 App 发一个回车
-    print("   \(s)，按回车开始 ", terminator: "")
-    guard readLine() != nil else { throw Failure("需要在终端里交互运行") }
+    print("   \(s), then press Enter to start ", terminator: "")
+    guard readLine() != nil else { throw Failure("This test needs an interactive terminal") }
 }
 func yes(_ s: String) -> Bool {
     tcflush(STDIN_FILENO, TCIFLUSH)
@@ -199,34 +199,34 @@ struct Case { let title: String; let touch: Bool; let run: () throws -> String }
 
 /// 先通过一次认证并让手指留在传感器上，然后撤销、发新请求，确认压着的手指过不了。
 func heldFinger(cancelBetween: Bool) throws -> String {
-    try enter("准备好用已登记的手指")
+    try enter("Get an enrolled finger ready")
     try revoke(); try request()
-    say("按住传感器，不要松，直到提示抬手")
+    say("Press and hold the sensor. Do not lift until told to")
     try waitMatch()
     try revoke()                       // 手指还在上面
     if cancelBetween { try request(); try cancel() }
     try request()
-    info("已撤销并重新请求，继续按住 4 秒…")
+    info("Revoked and requested again. Keep holding for 4 s...")
     let held = try results(for: 4)
-    say("现在抬手，先别再摸")
+    say("Lift your finger now. Do not touch again yet")
     let lifted = try results(for: 3)
-    guard yes("刚才是一直按着、抬手后没再碰吗？") else { throw Invalid(msg: "操作不符合要求，请重跑") }
-    if held.contains(OK) { throw Failure("手指没抬起，旧触摸通过了新请求") }
-    if lifted.contains(OK) { throw Failure("抬手之后没有新触摸，请求却通过了") }
+    guard yes("Did you hold the whole time and not touch again after lifting?") else { throw Invalid(msg: "The steps were not followed, run this test again") }
+    if held.contains(OK) { throw Failure("The finger was never lifted, but the old touch passed the new request") }
+    if lifted.contains(OK) { throw Failure("The request passed after lifting, without a new touch") }
     // 回答问题可能用掉不少时间，重新发一次请求再等新触摸。
     try revoke(); try request()
-    say("再摸一次")
+    say("Touch the sensor again")
     try waitMatch()
-    return "压着不通过，抬手后新触摸才通过"
+    return "a held finger did not pass, a new touch did"
 }
 
 let cases: [Case] = [
-    Case(title: "命令应答：空闲时连发 5 次都回 [35 00]", touch: false) {
+    Case(title: "Response: 5 revokes in a row while idle all return [35 00]", touch: false) {
         var ms: [Int] = []
         for _ in 0..<5 { let t = Date(); try revoke(); ms.append(Int(Date().timeIntervalSince(t) * 1000)) }
-        return "应答耗时 \(ms.map(String.init).joined(separator: "/")) ms"
+        return "response times \(ms.map(String.init).joined(separator: "/")) ms"
     },
-    Case(title: "撤销等待中的密钥请求（约 28 秒，别碰传感器）", touch: false) {
+    Case(title: "Revoke a pending key request (about 28 s, do not touch the sensor)", touch: false) {
         // 用密钥类请求而不是 AUTH_REQUEST：后者超时是静默的，撤没撤掉看不出来。
         // 密钥类请求没撤掉的话，设备 25 秒时会发 [06]。条目 255 不存在，误触也算不出动态码。
         try revoke()
@@ -235,42 +235,42 @@ let cases: [Case] = [
         try revoke()
         let end = Date().addingTimeInterval(28)
         while let f = try link.next(until: end) {
-            if f == TIMEOUT { throw Failure("请求没撤掉，设备仍等到了超时") }
-            if f[0] == 0x21 || f.count == 1 { throw Invalid(msg: "期间有触摸或其他操作（收到 \(hex([f[0]]))），请重跑") }
+            if f == TIMEOUT { throw Failure("The request was not revoked, the device still timed out on it") }
+            if f[0] == 0x21 || f.count == 1 { throw Invalid(msg: "There was a touch or other activity (received \(hex([f[0]]))), run this test again") }
         }
-        return "28 秒内没有超时通知"
+        return "no timeout notification within 28 s"
     },
-    Case(title: "撤销等待中的 AUTH_REQUEST", touch: true) {
-        try enter("准备好用已登记的手指")
+    Case(title: "Revoke a pending AUTH_REQUEST", touch: true) {
+        try enter("Get an enrolled finger ready")
         try request(); try revoke()
-        say("轻点一下传感器就松开（别长按，否则会锁屏）")
+        say("Tap the sensor briefly (a long press locks the screen)")
         let end = Date().addingTimeInterval(20)
         while let f = try link.next(until: end) {
-            if f == OK { throw Failure("请求没撤掉，触摸通过了它") }
+            if f == OK { throw Failure("The request was not revoked, the touch passed it") }
             if f[0] == 0x21 {
                 Thread.sleep(forTimeInterval: 1)     // 等 App 的确认应答过去
-                return "触摸只按普通触摸上报，没有通过认证"
+                return "the touch was reported as an ordinary match and passed no request"
             }
         }
-        throw Invalid(msg: "20 秒内没认出手指，请重跑")
+        throw Invalid(msg: "No finger recognised within 20 s, run this test again")
     },
-    Case(title: "撤销 10 秒冷却期", touch: true) {
-        try enter("准备好用已登记的手指")
+    Case(title: "Revoke the 10-second cooldown", touch: true) {
+        try enter("Get an enrolled finger ready")
         try revoke()
-        if try cooldownActive() { throw Failure("撤销之后冷却期仍有效") }
+        if try cooldownActive() { throw Failure("The cooldown is still active after the revoke") }
         try request()
-        say("摸一下传感器")
+        say("Touch the sensor")
         try waitMatch()
-        guard try cooldownActive() else { throw Invalid(msg: "通过认证后没进入冷却期，没法验证撤销") }
+        guard try cooldownActive() else { throw Invalid(msg: "No cooldown started after the match, so the revoke cannot be checked") }
         try revoke()
-        if try cooldownActive() { throw Failure("撤销之后冷却期仍有效") }
-        return "认证后免验证，撤销后立刻重新要指纹"
+        if try cooldownActive() { throw Failure("The cooldown is still active after the revoke") }
+        return "cooldown was active after the match and gone right after the revoke"
     },
-    Case(title: "压着的手指不能通过新请求", touch: true) { try heldFinger(cancelBetween: false) },
-    Case(title: "撤销后再取消（GATE_CANCEL），压着的手指仍不能通过", touch: true) { try heldFinger(cancelBetween: true) },
-    Case(title: "按住时反复撤销和请求，传感器不失灵", touch: true) {
-        try enter("准备好用已登记的手指")
-        say("按住传感器，不要松，直到提示抬手（约 8 秒）")
+    Case(title: "A held finger cannot pass a new request", touch: true) { try heldFinger(cancelBetween: false) },
+    Case(title: "A held finger still cannot pass after a revoke and GATE_CANCEL", touch: true) { try heldFinger(cancelBetween: true) },
+    Case(title: "Repeated revoke and request while holding, the sensor keeps working", touch: true) {
+        try enter("Get an enrolled finger ready")
+        say("Press and hold the sensor. Do not lift until told to (about 10 s)")
         var passed = 0, rounds = 0
         let end = Date().addingTimeInterval(8)
         while Date() < end {
@@ -278,15 +278,15 @@ let cases: [Case] = [
             passed += try results(for: 0.3).filter { $0 == OK }.count
         }
         passed += try results(for: 2).filter { $0 == OK }.count
-        say("现在抬手")
+        say("Lift your finger now")
         Thread.sleep(forTimeInterval: 2)
-        guard yes("刚才是一直按着、只按了一次吗？") else { throw Invalid(msg: "操作不符合要求，请重跑") }
+        guard yes("Did you press once and hold the whole time?") else { throw Invalid(msg: "The steps were not followed, run this test again") }
         // 手指刚好落在两次撤销之间时，第一次通过是合理的；同一次按压不能有第二次。
-        if passed > 1 { throw Failure("同一次按压通过了 \(passed) 次") }
+        if passed > 1 { throw Failure("One press passed \(passed) times") }
         try revoke(); try request()
-        say("再摸一次，确认传感器还正常")
+        say("Touch again to check that the sensor still works")
         try waitMatch()
-        return "\(rounds) 轮，按压期间通过 \(passed) 次，之后触摸正常"
+        return "\(rounds) rounds, passed \(passed) time(s) during the press, sensor works afterwards"
     },
 ]
 
@@ -294,8 +294,8 @@ let cases: [Case] = [
 
 let args = Array(CommandLine.arguments.dropFirst())
 if args.contains("-h") || args.contains("--help") {
-    print("用法: run.sh [--auto] [-v] [用例编号 …]\n  --auto  只跑不用摸传感器的用例\n  -v      显示收发的命令\n")
-    for (i, c) in cases.enumerated() { print("  \(i + 1). \(c.title)\(c.touch ? "（需要触摸）" : "")") }
+    print("Usage: run.sh [--auto] [-v] [test number ...]\n  --auto  run only the tests that need no touch\n  -v      show the commands sent and received\n")
+    for (i, c) in cases.enumerated() { print("  \(i + 1). \(c.title)\(c.touch ? " (touch needed)" : "")") }
     exit(0)
 }
 let auto = args.contains("--auto")
@@ -303,22 +303,22 @@ link.verbose = args.contains("-v")
 let rest = args.filter { $0 != "--auto" && $0 != "-v" }
 let only = rest.compactMap(Int.init)
 if only.count != rest.count || only.contains(where: { !(1...cases.count).contains($0) }) {
-    print("不认识的参数，见 --help"); exit(2)
+    print("Unknown argument, see --help"); exit(2)
 }
 
 // Ctrl+C 时把还挂着的请求撤掉，别让设备一直闪。
 signal(SIGINT, SIG_IGN)
 let sig = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global())
-sig.setEventHandler { link.send(0x37); Thread.sleep(forTimeInterval: 0.8); print("\n已中断"); exit(130) }
+sig.setEventHandler { link.send(0x37); Thread.sleep(forTimeInterval: 0.8); print("\nInterrupted"); exit(130) }
 sig.resume()
 
 do {
     try link.open()
     let before = try status()
-    print("设备固件 \(before.ver.0).\(before.ver.1).\(before.ver.2).\(before.build)")
-    guard before.ver >= (1, 9, 7) else { throw Failure("AUTH_REVOKE 需要 1.9.7 或更新的固件") }
-    guard before.paired == 1, before.bitmap & 0x1F != 0 else { throw Failure("设备没配对，或没有登记认证指纹") }
-    print("测试期间别用 sudo、锁屏或 immurok App，它们共用同一台设备。\n")
+    print("Device firmware \(before.ver.0).\(before.ver.1).\(before.ver.2).\(before.build)")
+    guard before.ver >= (1, 9, 7) else { throw Failure("AUTH_REVOKE needs firmware 1.9.7 or newer") }
+    guard before.paired == 1, before.bitmap & 0x1F != 0 else { throw Failure("The device is not paired, or has no enrolled authentication fingerprint") }
+    print("Do not use sudo, the lock screen or the immurok app during the test. They share the same device.\n")
 
     var failed = 0, invalid = 0, ran = 0
     for (i, c) in cases.enumerated() where only.isEmpty || only.contains(i + 1) {
@@ -326,17 +326,17 @@ do {
         print("[\(i + 1)] \(c.title)")
         ran += 1
         link.drain()
-        do { print("   \u{1B}[32m通过\u{1B}[0m  \(try c.run())\n") }
-        catch let e as Invalid { invalid += 1; print("   \u{1B}[33m无效\u{1B}[0m  \(e.msg)\n") }
-        catch let e as Failure { failed += 1; print("   \u{1B}[31m失败\u{1B}[0m  \(e.msg)\n") }
+        do { print("   \u{1B}[32mPASS\u{1B}[0m  \(try c.run())\n") }
+        catch let e as Invalid { invalid += 1; print("   \u{1B}[33mINVALID\u{1B}[0m  \(e.msg)\n") }
+        catch let e as Failure { failed += 1; print("   \u{1B}[31mFAIL\u{1B}[0m  \(e.msg)\n") }
         try? cancel()
     }
     let after = try status()
     if (after.bitmap, after.paired) != (before.bitmap, before.paired) {
-        failed += 1; print("\u{1B}[31m失败\u{1B}[0m  测试前后指纹或配对状态变了")
+        failed += 1; print("\u{1B}[31mFAIL\u{1B}[0m  The fingerprints or pairing state changed during the test")
     }
-    print("共 \(ran) 项：通过 \(ran - min(failed, ran) - invalid)，失败 \(failed)，无效 \(invalid)")
+    print("\(ran) test(s): \(ran - min(failed, ran) - invalid) passed, \(failed) failed, \(invalid) invalid")
     exit(failed > 0 ? 1 : invalid > 0 ? 3 : 0)
 } catch let e as Failure {
-    print("\u{1B}[31m错误\u{1B}[0m  \(e.msg)"); exit(2)
+    print("\u{1B}[31mERROR\u{1B}[0m  \(e.msg)"); exit(2)
 }
