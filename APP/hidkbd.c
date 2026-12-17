@@ -362,6 +362,7 @@ static uint8_t s_pending_payload_len = 0;   // Length of cached payload
 static uint32_t s_pending_cmd_start = 0;    // TMOS tick when gate started
 // Deferred delete: separate from s_pending_cmd to avoid race with concurrent FP match
 static uint8_t s_deferred_delete_id = 0xFF; // 0xFF = no deferred delete
+static uint8_t s_revoke_lift = 0;           // AUTH_REVOKE 启动的等抬指还在跑，GATE_CANCEL 不许掐掉
 #define FP_GATE_TIMEOUT_MS  25000           // 25s overall gate timeout (App has 30s)
 // FP gate cooldown is split by command category so that one type of recent
 // FP verify doesn't unintentionally free up a different sensitive operation.
@@ -879,6 +880,26 @@ static uint8_t adv_led_color(void)
     return (immurok_security_active_slot() == IMMUROK_SLOT_2) ? 'W' : 'B';
 }
 
+// 灯现在该不该归广播闪烁：未连接 + FAST 广播中 + 没有登记/配对流程占着灯。
+static uint8_t adv_led_due(void)
+{
+    return !s_ble_connected && s_adv_phase == ADV_PHASE_FAST && !ADV_HOLD_OFF()
+           && !s_enroll_active && !s_pair_wait_button;
+}
+
+// 结束一段常亮指示（识别蓝/红灯、按键黄灯）：还在广播就接回广播闪烁，否则熄灭。
+// 断连期间也可能走到的收尾处用它，不要直接 led_stop()：那样设备还在广播灯却灭了
+// （深睡后触摸唤醒，识别完抬指就是这样，2026-12-17）。
+static void led_release(void)
+{
+    led_stop();
+    // 指纹门还在等触摸（请求到达时手指还压着，抬起后才轮到它）：接回等待提示。
+    // 运算中 s_pending_cmd 也可能非零，那时不是在等手指。
+    if(!s_long_op_busy && (s_pending_cmd != 0 || immurok_security_has_pending_auth()))
+        led_blink_start(fp_indicator_color());
+    else if(adv_led_due()) led_blink_start(adv_led_color());
+}
+
 // Kick the async PS_Sleep + VCC-cut state machine. Use instead of fp_power_off
 // when the finger may still be on the sensor (sleep would NACK or hang).
 // Cancels the idle FP_POWER_OFF_EVT timer too — otherwise it would fire
@@ -1028,9 +1049,8 @@ static uint16_t LED_ProcessEvent(uint8_t task_id, uint16_t events)
         // 各种提示都会这样。用户看到灯灭以为广播停了，再触摸时
         // adv_restart_fast_cycle() 因 phase 已是 FAST 静默返回，灯也不回来
         // （2026-09-19 slot 2 串口对出）。逐个分支补太散，统一在这里兜底：
-        // 只在「未连接 + FAST 广播中 + 没有别的流程占着灯」时恢复。
-        if(!s_ble_connected && s_adv_phase == ADV_PHASE_FAST && !ADV_HOLD_OFF()
-           && !s_search_active && !s_enroll_active && !s_pair_wait_button)
+        // 只在 adv_led_due() 且没有搜索在跑时恢复（常亮灯的收尾见 led_release）。
+        if(adv_led_due() && !s_search_active)
         {
             led_blink_start(adv_led_color());
         }
@@ -1349,7 +1369,7 @@ static uint16_t LED_ProcessEvent(uint8_t task_id, uint16_t events)
                 // blue (match) / red (no-match) indicator the search
                 // result handler armed; otherwise the LED stays stuck.
                 PRINT("Long-press lock suppressed (no app)\n");
-                led_stop();
+                led_release();
             }
             else if(s_lock_pending)
             {
@@ -2550,7 +2570,7 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
                 // Released during 1-3s warning — cancel
                 PRINT("Long-press cancelled (%dms)\n", (int)elapsed);
 #if HAS_RGB_LED
-                led_stop();
+                led_release();
 #endif
                 if(s_pair_wait_button) {
                     // Pair-wait was active: long press abandons the pair.
@@ -2723,10 +2743,10 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
                 PRINT("Touch ignored: BLE not connected\n");
                 s_wait_finger_lift = 1;
 #if HAS_RGB_LED
-                // Brief yellow, then restore blue advertising blink
+                // Brief yellow, then restore advertising blink
                 led_stop();
                 led_on('Y');
-                s_led_color = 'B';
+                s_led_color = adv_led_color();
                 s_led_blink = 1;
                 s_led_toggle = 0;
                 s_led_on_ticks = LED_BLINK_TICKS;
@@ -3565,6 +3585,17 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
 
             case 3:  // WAIT_LIFT: async poll GET_IMAGE until finger removed
             {
+                // AUTH_REVOKE 可能在 fp_power_off() 等 ack 时嵌套进来，它排的这次
+                // 轮询轮到时模块已断电。断电那条路自己确认过抬指（sleep ack，或
+                // no-ack 后的 touch-reset），这里收尾即可，别对着没电的模块轮询 60s。
+                if(!fp_is_powered()) {
+                    s_search_active = 0;
+                    s_revoke_lift = 0;
+#if HAS_RGB_LED
+                    if(!s_pair_wait_button) led_release();
+#endif
+                    return (events ^ FP_SEARCH_EVT);
+                }
                 // Reset the FP idle timer on every WAIT_LIFT iteration. The
                 // 10s FP_POWER_OFF_DELAY would otherwise fire mid-hold and
                 // call fp_async_off_start with the finger still on, which
@@ -3621,7 +3652,7 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
                     if(s_pair_wait_button) {
                         led_blink_start_ex('W', 320, 320);
                     } else {
-                        led_stop();
+                        led_release();
                     }
 #endif
                     fp_async_off_start();
@@ -3665,6 +3696,7 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
                     PRINT_V("Finger lifted (debounced %d)\n", s_lift_confirm);
                     s_lift_confirm = 0;
                     s_search_active = 0;
+                    s_revoke_lift = 0;
                     s_wait_finger_lift = 0;
                     s_wait_lift_no_match = 0;
 #if HAS_RGB_LED
@@ -3680,7 +3712,7 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
                          * 恢复白闪，参数与 PAIR_INIT 启动处一致。 */
                         led_blink_start_ex('W', 320, 320);
                     } else {
-                        led_stop();
+                        led_release();
                     }
 #endif
                     if(!s_enroll_active) {
@@ -6118,6 +6150,62 @@ static void fp_gate_enter(void)
     tmos_start_task(hidEmuTaskId, FP_POWER_OFF_EVT, FP_GATE_PENDING_TIMEOUT);
 }
 
+// AUTH_REVOKE：撤销一切已有授权，并让此刻压着的手指作废（判定见 fp_policy.h）。
+static void fp_auth_revoke(void)
+{
+    uint8_t had_gate = (s_pending_cmd != 0 || immurok_security_has_pending_auth());
+
+    tmos_memset(s_fp_gate_last, 0, sizeof(s_fp_gate_last));
+    s_pending_cmd = 0;
+    s_pending_payload_len = 0;
+    s_gate_fail_count = 0;
+    if(immurok_security_has_pending_auth()) immurok_security_auth_cancel();
+    // 没被确认的 0x21 会随重连 / GET_STATUS 重发，那也是旧授权。
+    s_fp_notify_pending = 0;
+    tmos_stop_task(hidEmuTaskId, FP_NOTIFY_RETRY_EVT);
+
+    switch(fp_policy_revoke_lift(s_touch_reset || s_sleep_retry_active,
+                                 fp_is_powered(), TOUCH_ReadPin() != 0))
+    {
+    case FP_REVOKE_POLL:
+    {
+        // 还没开始搜时模块可能正在上电（0x55 未到），给它 200ms。
+        uint16_t delay = s_search_active ? 32 : 320;
+        tmos_stop_task(hidEmuTaskId, FP_WAKE_DONE_EVT);
+        tmos_stop_task(hidEmuTaskId, FP_AUTH_EVT);
+        s_search_active = 1;
+        s_search_state = 3;          // WAIT_LIFT
+        s_search_substate = 0;
+        s_search_start_time = TMOS_GetSystemClock();
+        s_lift_confirm = 0;
+        s_wait_lift_no_match = 0;    // 不要 2s 软上限：一直等到抬指
+        s_revoke_lift = 1;
+        lock_hold_rearm(1);          // 长按锁屏照旧
+        fp_reset_power_timer();
+        tmos_start_task(hidEmuTaskId, FP_SEARCH_EVT, delay);
+        break;
+    }
+    case FP_REVOKE_RESET:
+        s_wait_finger_lift = 1;
+        s_touch_reset = 1;
+        s_touch_reset_retry = 0;
+        fp_power_on();
+        s_fp_power_on_tick = RTC_GetCycle32k();
+        tmos_start_task(hidEmuTaskId, FP_WAKE_DONE_EVT, 48);  // 30ms
+        break;
+    case FP_REVOKE_INFLIGHT:
+        // sleep ack（=抬指）时清。重试用尽强行断电时它留着，压着的手指就算又
+        // 触发一次 TOUCH 中断也开不了搜索。
+        s_wait_finger_lift = 1;
+        break;
+    default:
+        break;
+    }
+#if HAS_RGB_LED
+    if(had_gate) led_release();      // 灭掉被撤销那个请求的等待闪烁
+#endif
+}
+
 static void HidEmu_ImmurokCccChangeCB(uint8_t enabled)
 {
     // Only use CCCD disable as a disconnect signal.
@@ -7399,6 +7487,17 @@ static void HidEmu_ImmurokCommandCB(uint16_t connHandle, uint8_t *pData, uint8_t
         }
         break;
 
+    case IMMUROK_CMD_AUTH_REVOKE:
+        if(s_enroll_active) {
+            rspBuf[0] = IMMUROK_RSP_BUSY;   // 登记占着传感器，什么都没撤销
+            break;
+        }
+        fp_auth_revoke();
+        rspBuf[0] = IMMUROK_CMD_AUTH_REVOKE;
+        rspBuf[1] = IMMUROK_RSP_OK;
+        rspLen = 2;
+        break;
+
     case IMMUROK_CMD_GATE_CANCEL:
         PRINT_V("  GATE_CANCEL\n");
         {
@@ -7426,9 +7525,12 @@ static void HidEmu_ImmurokCommandCB(uint16_t connHandle, uint8_t *pData, uint8_t
             // not running and FP_POWER_OFF_EVT is gated on !s_enroll_active).
             s_gate_fail_count = 0;
             s_gate_preheat = 0;
-            s_search_active = 0;
-            s_wait_finger_lift = 0;
-            tmos_stop_task(hidEmuTaskId, FP_SEARCH_EVT);
+            // AUTH_REVOKE 的等抬指要跑完：掐掉的话下一个请求会拿还压着的手指过门。
+            if(!(s_revoke_lift && s_search_active && s_search_state == 3)) {
+                s_search_active = 0;
+                s_wait_finger_lift = 0;
+                tmos_stop_task(hidEmuTaskId, FP_SEARCH_EVT);
+            }
             tmos_stop_task(hidEmuTaskId, FP_AUTH_EVT);
             /* touch-reset 不是 gate 活动，是传感器卫生 —— 它正驱动着
              * FP_WAKE_DONE_EVT 去补发 PS_Sleep。在这里停掉会让

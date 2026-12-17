@@ -64,6 +64,12 @@ extern "C" {
 //   [0x34, 0x01] 用户已按按钮，ECDH 计算开始
 //   [0x34, 0x02] 用户长按取消
 #define IMMUROK_NTF_PAIR_BUTTON     0x34
+// 撤销一切已有的指纹授权（1.9.7+）：三类冷却期、挂起的指纹门 / AUTH_REQUEST、
+// 缓存待重发的 0x21。之后要通过认证必须有一次新的触摸，已压着的手指得先抬起。
+// 成功回 [0x35][0x00]。应答带命令码且通知按序到达，主机可把它当屏障：在它之前
+// 收到的结果都属于旧请求，之后的才属于新请求。登记中 / OTA / 运算中回 [0xFD]，
+// 此时什么都没撤销。旧固件回 [0xFF]。
+#define IMMUROK_CMD_AUTH_REVOKE     0x35
 #define IMMUROK_CMD_FACTORY_RESET   0x36
 #define IMMUROK_CMD_GATE_CANCEL    0x37
 #define IMMUROK_CMD_CHALLENGE      0x38  // Challenge-response device verification

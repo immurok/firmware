@@ -93,8 +93,20 @@ static void test_enroll_mode_per_capture(void)
     CHECK(FP_ENROLL_CAPTURES <= 12, "module has 12 feature buffers per template");
 }
 
+/* 1.9.7：AUTH_REVOKE 之前就压着的手指不能满足之后的请求。 */
+static void test_revoke_lift(void)
+{
+    CHECK(fp_policy_revoke_lift(false, false, false) == FP_REVOKE_NONE, "off + no finger -> nothing to wait for");
+    CHECK(fp_policy_revoke_lift(false, false, true) == FP_REVOKE_RESET, "off + finger just landed -> consume it");
+    CHECK(fp_policy_revoke_lift(false, true, false) == FP_REVOKE_POLL, "powered: TOUCH low is not proof of lift");
+    CHECK(fp_policy_revoke_lift(false, true, true) == FP_REVOKE_POLL, "powered + touch -> poll for lift");
+    CHECK(fp_policy_revoke_lift(true, true, true) == FP_REVOKE_INFLIGHT, "sleep in flight already waits for lift");
+    CHECK(fp_policy_revoke_lift(true, false, true) == FP_REVOKE_INFLIGHT, "sleep in flight wins over reset");
+}
+
 int main(void)
 {
+    RUN(test_revoke_lift);
     RUN(test_score_floor);
     RUN(test_enroll_mode_per_capture);
     RUN(test_enroll_duplicate_only_across_kinds);

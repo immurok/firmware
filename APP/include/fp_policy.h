@@ -94,4 +94,22 @@ static inline uint8_t fp_policy_enroll_mode(uint8_t capture_no)
     return (capture_no <= FP_ENROLL_SPREAD) ? FP_ENROLL_LOGIC_MODE : FP_ENROLL_LAST_MODE;
 }
 
+/* AUTH_REVOKE 收到时，传感器上可能还压着手指（或有一次搜索在跑）。那次触摸
+ * 发生在撤销之前，不能拿来满足之后的请求，所以要先看到抬指。怎么等：
+ *   NONE     模块已断电且 TOUCH 为低：传感器上没有手指，下一次触摸必是新的
+ *   INFLIGHT touch-reset / 异步 PS_Sleep 在跑：它们要等到 sleep ack 才放手，
+ *            而按着时 R599S 不应答 PS_Sleep，本身就是在等抬指，不要插手
+ *   POLL     模块通电：转入 WAIT_LIFT 轮询（连续两次「无手指」）
+ *   RESET    模块断电但 TOUCH 为高：触摸刚到、还没开始搜，走 touch-reset 吃掉 */
+typedef enum { FP_REVOKE_NONE, FP_REVOKE_INFLIGHT, FP_REVOKE_POLL, FP_REVOKE_RESET } fp_revoke_lift_t;
+
+static inline fp_revoke_lift_t fp_policy_revoke_lift(bool sleep_in_flight, bool powered, bool touch_high)
+{
+    if (sleep_in_flight)
+        return FP_REVOKE_INFLIGHT;
+    if (powered)
+        return FP_REVOKE_POLL;      /* 通电时 TOUCH 引脚不可信，不看它 */
+    return touch_high ? FP_REVOKE_RESET : FP_REVOKE_NONE;
+}
+
 #endif /* FP_POLICY_H */
