@@ -24,6 +24,7 @@
 #include "fingerprint.h"
 #include "immurok_security.h"
 #include "immurok_slots.h"
+#include "dual_host.h"
 #include "immurok_tick.h"
 #include "fp_policy.h"
 #include "pair_policy.h"
@@ -352,7 +353,7 @@ static uint8_t  s_fp_diag = 0;
 static uint32_t s_fp_diag_start = 0;
 static uint8_t  s_fp_diag_gen_ack = 0;      // 本次触摸最后一次 GenChar 失败的确认码
 static uint32_t s_fp_notify_start_time = 0; // Start time for 15s timeout
-static uint8_t s_fp_notify_data[64];        // Cached notification data (0x21 + page_id + pwd)
+static uint8_t s_fp_notify_data[11];        // Cached notification data (0x21 + page_id + pwd)
 static uint8_t s_fp_notify_len = 0;         // Length of cached data
 
 // Fingerprint-gated write state machine
@@ -533,7 +534,7 @@ static void apply_ble_pairing_mode(void)
      *
      * 曾经这里是「整机已配对 && PIN 窗口没开 → NO_PAIRING」。PIN 链路
      * 2026-08-03 移除后改成现在这样。 */
-    uint8_t mode = immurok_security_active_slot_paired()
+    uint8_t mode = (g_dual_host_active || immurok_security_active_slot_paired())
         ? GAPBOND_PAIRING_MODE_NO_PAIRING
         : GAPBOND_PAIRING_MODE_WAIT_FOR_REQ;
     GAPBondMgr_SetParameter(GAPBOND_PERI_PAIRING_MODE, sizeof(uint8_t), &mode);
@@ -550,6 +551,17 @@ volatile uint8_t g_tamper_irq_flag = 0;
 
 // BLE connection state (set/cleared in GAP state callback)
 static uint8_t s_ble_connected = 0;
+#ifdef IMMUROK_DUAL_HOST
+static dual_host_t s_dual;
+static bool s_dual_quiesced;
+static uint8_t s_pair_peer[6];
+static uint8_t s_pair_peer_type;
+static bool dual_flush(void);
+static bool dual_encrypted(uint16_t conn);
+static void dual_match(uint16_t finger);
+static void dual_link_removed(uint16_t conn, uint8_t change);
+static void dual_quiesce(void);
+#endif
 
 // M9：对端地址在链路加密后才落盘 0x6300。连接建立时先暂存到这里，
 // PEER_RECORD_EVT 轮询 linkDB，加密了才写（合法主机有 LTK 会加密；
@@ -993,6 +1005,13 @@ static uint16_t LED_ProcessEvent(uint8_t task_id, uint16_t events)
 {
     if(events & RSP_RETRY_EVT)
     {
+#ifdef IMMUROK_DUAL_HOST
+        if(g_dual_host_active) {
+            if(immurok_tmos_nested() || dual_flush())
+                ImmurokApp_RspDeferred();
+            return events ^ RSP_RETRY_EVT;
+        }
+#endif
         // 嵌套派发时外层的事件处理函数还没返回，队列排不出去，试了也白试：不试，
         // 也不计次数（指纹处理可以占住主循环一两秒，不能把 2.5s 的次数耗在这上面）。
         if(immurok_tmos_nested() || ImmurokService_FlushPending(1))
@@ -1238,6 +1257,16 @@ static uint16_t LED_ProcessEvent(uint8_t task_id, uint16_t events)
         // EEPROM_READ inline right after compute_secret crashes the chip.
         if(immurok_security_pair_save_pending) {
             immurok_security_pair_save_pending = 0;
+#ifdef IMMUROK_DUAL_HOST
+            int peer_ret = slot_meta_set_dual_peer(immurok_security_active_slot(),
+                                         s_pair_peer_type, s_pair_peer);
+            if(peer_ret != 0) {
+                // Do not activate a paired slot without a persisted identity.
+                PRINT("Dual setup: peer save failed; restarting\n");
+                SYS_ResetExecute();
+                return events ^ EEPROM_SAVE_EVT;
+            }
+#endif
             int ret = immurok_security_pair_save();
             PRINT_V("Deferred EEPROM save: ret=%d\n", ret);
             // Pair just claimed the device — flip pairing mode to NO_PAIRING
@@ -1315,6 +1344,12 @@ static uint16_t LED_ProcessEvent(uint8_t task_id, uint16_t events)
 
     if(events & LOCK_HOLD_EVT)
     {
+#ifdef IMMUROK_DUAL_HOST
+        if(g_dual_host_active) {
+            s_lock_pending = 0;
+            return events ^ LOCK_HOLD_EVT;
+        }
+#endif
         // Fires LOCK_HOLD_TICKS after TOUCH rising edge. We do NOT gate on
         // TOUCH_ReadPin()
         // here: R599S resets its DETECT line during/after match, so the GPIO
@@ -1496,6 +1531,16 @@ void HidEmu_CheckLowBatt(void)
     {
         PRINT("LOW_BATT: connected + low battery, disconnecting to enter low-batt sleep\n");
         s_low_batt_pending = 1;
+#ifdef IMMUROK_DUAL_HOST
+        if(g_dual_host_active) {
+            uint8_t enable = FALSE;
+            GAPRole_SetParameter(GAPROLE_ADVERT_ENABLED, sizeof(enable), &enable);
+            for(unsigned i = 0; i < DUAL_HOST_COUNT; i++)
+                if(s_dual.host[i].conn != DUAL_HOST_INVALID_CONN)
+                    GAPRole_TerminateLink(s_dual.host[i].conn);
+            return;
+        }
+#endif
         GAPRole_TerminateLink(hidEmuConnHandle);
         // 进低电在 LINK_TERMINATED 里做（等断开事件处理完）
     }
@@ -1989,6 +2034,13 @@ void HidEmu_Init()
 
     // Set up immurok custom service
     ImmurokService_AddService();
+#ifdef IMMUROK_DUAL_HOST
+    dual_host_init(&s_dual);
+    if(g_dual_host_active && linkDB_Register(dual_link_removed) != SUCCESS) {
+        PRINT("Dual setup: cannot register link lifecycle callback\n");
+        while(1) {}
+    }
+#endif
 
     // Register immurok command + CCCD callbacks
     static immurokServiceCBs_t immurokCBs = {
@@ -1997,7 +2049,9 @@ void HidEmu_Init()
     };
     ImmurokService_RegisterAppCBs(&immurokCBs);
 
-    // Set up OTA service
+    // The prototype is wired-flash-only. The OTA profile and its single-link
+    // write state are available in the default firmware build.
+#ifndef IMMUROK_DUAL_HOST
     OTAProfile_AddService(OTAPROFILE_SERVICE);
 
     // Register OTA callbacks
@@ -2006,6 +2060,7 @@ void HidEmu_Init()
         .pfnOTAProfileWrite = OTA_IAPWriteData
     };
     OTAProfile_RegisterAppCBs(&otaCBs);
+#endif
 
     // Register for HID Dev callback
     HidDev_Register(&hidEmuCfg, &hidEmuHidCBs);
@@ -2053,6 +2108,9 @@ __attribute__((noreturn)) void tamper_run_cleanup(void)
     LED_RED_On();
 
     // Transaction begin: mark case_opened so an interrupted wipe resumes on boot.
+#ifdef IMMUROK_DUAL_HOST
+    if(g_dual_host_active) dual_quiesce();
+#endif
     tamper_set_flag();
     WWDG_SetCounter(0);
 
@@ -2537,6 +2595,9 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
                 led_solid('R', 0);
 #endif
 
+#ifdef IMMUROK_DUAL_HOST
+                if(g_dual_host_active) dual_quiesce();
+#endif
                 // Order requested: keys → bonds → fingerprints, then reboot.
                 PRINT("Stage 1: clearing keys (password + ECDH + keystore)\n");
                 immurok_security_factory_reset();
@@ -2784,7 +2845,7 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
             //
             // 代价是没有 app 连着时每次触摸多一次传感器扫描。只在**已登记
             // 切换指纹**时才放行，没登记的设备行为一字不变。
-            else if(!s_app_connected && s_pending_cmd == 0
+            else if(!g_dual_host_active && !s_app_connected && s_pending_cmd == 0
                     && !immurok_security_has_pending_auth()
                     && !(g_cached_fp_bitmap & (1u << FP_SWITCH_SLOT))) {
                 // BLE connected but daemon/app has not subscribed to GATT
@@ -2817,6 +2878,9 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
             }
             else
             {
+#ifdef IMMUROK_DUAL_HOST
+                if(g_dual_host_active) dual_host_touch(&s_dual);
+#endif
                 // Block further touch events until finger is lifted
                 s_wait_finger_lift = 1;
 #if HAS_RGB_LED
@@ -3805,6 +3869,13 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
                 // 双主机：专用切换指纹只切主机，绝不落入下面任何一条认证
                 // 路径。放在这里（LED / 优先级分发之前）就是为了让它无法
                 // 被当成认证使用。
+#ifdef IMMUROK_DUAL_HOST
+                if(g_dual_host_active) {
+                    if(page_id < DUAL_HOST_COUNT && (g_cached_fp_bitmap & (1u << page_id)))
+                        dual_match(page_id);
+                    break;
+                }
+#endif
                 if(page_id == FP_SWITCH_SLOT && !fp_diag_active()) {
                     uint8_t target = (immurok_security_active_slot() == IMMUROK_SLOT_1)
                                    ? IMMUROK_SLOT_2 : IMMUROK_SLOT_1;
@@ -4125,6 +4196,7 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
                 }
                 // Priority 3: Proactive match - send signed 0x21 notification
                 // （诊断模式下不发：结果已经由 fp_diag_report 报过，这次触摸不解锁）
+#ifndef IMMUROK_DUAL_HOST
                 else if(!fp_diag_active())
                 {
 
@@ -4144,6 +4216,7 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
                     s_fp_notify_pending = 1;
                     s_fp_notify_start_time = TMOS_GetSystemClock();
                 }
+#endif
             }
             else
             {
@@ -5662,8 +5735,227 @@ static void hidEmuSendCtrlKey(void)
  *
  * @return  none
  */
+#ifdef IMMUROK_DUAL_HOST
+static bool dual_peer_is_stable(uint8_t type, const uint8_t addr[6])
+{
+    return type == ADDRTYPE_PUBLIC ||
+           (type == ADDRTYPE_STATIC && (addr[5] & 0xc0) == 0xc0);
+}
+
+static bool dual_peer_matches(uint8_t slot, uint8_t type, const uint8_t addr[6])
+{
+    uint8_t stored_type, stored_addr[6];
+    return slot_meta_get_peer(slot, &stored_type, stored_addr) == 0 &&
+           type == stored_type && memcmp(addr, stored_addr, sizeof(stored_addr)) == 0;
+}
+
+static bool dual_encrypted(uint16_t conn)
+{
+    return linkDB_Up(conn) && linkDB_State(conn, LINK_ENCRYPTED);
+}
+
+static void dual_link_removed(uint16_t conn, uint8_t change)
+{
+    if(change == LINKDB_STATUS_UPDATE_REMOVED) {
+        dual_host_disconnect(&s_dual, conn);
+        ImmurokService_HandleConnStatusCB(conn, change);
+    }
+}
+
+static void dual_command(uint16_t conn, const uint8_t *data, uint8_t len)
+{
+    dual_host_session_t *session = dual_host_by_conn(&s_dual, conn);
+    if(s_dual_quiesced || s_low_batt_pending || !session || !dual_encrypted(conn) || session->reply_len)
+        return;
+    uint8_t *reply = session->reply;
+    uint8_t reply_len = 1;
+    uint8_t slot = session - s_dual.host + 1;
+
+    if(len < 2 || len != 2 + data[1]) {
+        reply[0] = IMMUROK_RSP_INVALID_PARAM;
+    } else {
+        reply[0] = IMMUROK_RSP_UNKNOWN_CMD;
+        switch(data[0]) {
+        case IMMUROK_CMD_GET_STATUS:
+            reply[0] = IMMUROK_RSP_OK;
+            reply[1] = fp_user_bitmap();
+            reply[2] = 1;
+            Batt_GetParameter(BATT_PARAM_LEVEL, &reply[3]);
+            reply[4] = FW_VERSION_MAJOR;
+            reply[5] = FW_VERSION_MINOR;
+            reply[6] = FW_VERSION_PATCH;
+            reply[7] = FW_BUILD_NUMBER >> 8;
+            reply[8] = FW_BUILD_NUMBER & 0xff;
+            reply_len = 9;
+            break;
+        case IMMUROK_CMD_CHALLENGE:
+            reply[0] = IMMUROK_CMD_CHALLENGE;
+            reply[1] = 0xff;
+            reply_len = 2;
+            if(data[1] == 8 && immurok_security_challenge_for_slot(slot, data + 2, reply + 1) == 0)
+                reply_len = 9;
+            break;
+        case IMMUROK_CMD_PAIR_STATUS:
+            reply[0] = IMMUROK_CMD_PAIR_STATUS;
+            reply[1] = 1;
+            reply_len = 2;
+            break;
+        case IMMUROK_CMD_SLOT_STATUS:
+            reply[0] = IMMUROK_CMD_SLOT_STATUS;
+            reply[1] = IMMUROK_RSP_OK;
+            reply[2] = 3;
+            reply[3] = slot;
+            reply_len = 4;
+            break;
+        case IMMUROK_CMD_FP_LIST:
+            reply[0] = IMMUROK_RSP_OK;
+            reply[1] = fp_user_bitmap();
+            reply_len = 2;
+            break;
+        case IMMUROK_CMD_FP_MATCH_ACK:
+            if(!data[1]) {
+                dual_host_ack(&s_dual, conn);
+                if(slot == IMMUROK_SLOT_2) return;  // Linux ACK is fire-and-forget.
+                reply[0] = IMMUROK_RSP_OK;
+            }
+            break;
+        default:
+            // No fingerprint gates, cooldowns, keystore commands or
+            // mutable device settings on concurrent links.
+            break;
+        }
+    }
+    session->ready_on_reply = reply[0] == IMMUROK_CMD_CHALLENGE && reply_len == 9;
+    session->reply_len = reply_len;
+    session->reply_tick = TMOS_GetSystemClock();
+    ImmurokApp_RspDeferred();
+}
+
+static dual_tx_result_t dual_send(uint16_t conn, const uint8_t *data, uint8_t len)
+{
+    bStatus_t status = ImmurokService_SendTo(conn, data, len);
+    if(status == SUCCESS)
+        return DUAL_TX_SENT;
+    if(status == blePending || status == bleNoResources ||
+       status == bleMemAllocError || status == MSG_BUFFER_NOT_AVAIL)
+        return DUAL_TX_RETRY;
+    return DUAL_TX_DROP;
+}
+
+static bool dual_flush(void)
+{
+    if(s_dual_quiesced || s_low_batt_pending) return false;
+    return dual_host_flush(&s_dual, TMOS_GetSystemClock(), 2500u * 1600u / 1000u, dual_send);
+}
+
+static void dual_match(uint16_t finger)
+{
+    dual_host_session_t *session = dual_host_match_target(&s_dual, finger);
+    if(s_dual_quiesced || s_low_batt_pending || !session || !dual_encrypted(session->conn)) {
+        PRINT("Dual match dropped finger=%u (no ready owner)\n", finger);
+        return;
+    }
+    if(!session->match_queued &&
+       immurok_security_sign_for_slot(finger + 1, IMMUROK_NTF_SCREEN_UNLOCK,
+                                      finger, session->match) > 0) {
+        session->match_tick = TMOS_GetSystemClock();
+        session->match_queued = true;
+        ImmurokApp_RspDeferred();
+    }
+}
+
+static void dual_quiesce(void)
+{
+    s_dual_quiesced = true;
+    uint8_t enable = FALSE;
+    GAPRole_SetParameter(GAPROLE_ADVERT_ENABLED, sizeof(enable), &enable);
+    for(unsigned i = 0; i < DUAL_HOST_COUNT; i++) {
+        uint16_t conn = s_dual.host[i].conn;
+        if(conn != DUAL_HOST_INVALID_CONN)
+            GAPRole_TerminateLink(conn);
+    }
+    dual_host_init(&s_dual);
+}
+
+static void dual_gap_event(gapRoleEvent_t *event)
+{
+    if(!event)
+        return;
+    if(event->gap.opcode == GAP_LINK_ESTABLISHED_EVENT && event->gap.hdr.status == SUCCESS) {
+        const gapEstLinkReqEvent_t *link = &event->linkCmpl;
+        unsigned slot = DUAL_HOST_COUNT;
+        if(dual_peer_is_stable(link->devAddrType, link->devAddr)) {
+            bool win = dual_peer_matches(IMMUROK_SLOT_1, link->devAddrType, link->devAddr);
+            bool linux_peer = dual_peer_matches(IMMUROK_SLOT_2, link->devAddrType, link->devAddr);
+            if(win != linux_peer && immurok_security_slot_occupied(win ? IMMUROK_SLOT_1 : IMMUROK_SLOT_2))
+                slot = win ? 0 : 1;
+        }
+        if(s_dual_quiesced || s_low_batt_pending || ADV_HOLD_OFF() ||
+           !dual_host_connect(&s_dual, slot, link->connectionHandle)) {
+            PRINT("Dual link rejected handle=%u type=%u\n", link->connectionHandle, link->devAddrType);
+            GAPRole_TerminateLink(link->connectionHandle);
+            return;
+        }
+        PRINT("Dual link connected slot=%u handle=%u\n", slot + 1, link->connectionHandle);
+        if(!s_ble_connected)
+            HidDev_StartBattMonitor();
+    } else if(event->gap.opcode == GAP_LINK_TERMINATED_EVENT) {
+        dual_link_removed(event->linkTerminate.connectionHandle, LINKDB_STATUS_UPDATE_REMOVED);
+        PRINT("Dual link disconnected handle=%u reason=%u\n",
+              event->linkTerminate.connectionHandle, event->linkTerminate.reason);
+    } else {
+        return;
+    }
+
+    unsigned links = 0;
+    for(unsigned i = 0; i < DUAL_HOST_COUNT; i++)
+        links += s_dual.host[i].conn != DUAL_HOST_INVALID_CONN;
+    s_ble_connected = links != 0;
+    if(!links)
+        HidDev_StopBattMonitor();
+    if(s_low_batt_pending && !links) {
+        s_low_batt_pending = 0;
+        enter_low_batt_sleep();
+        return;
+    }
+    // Stay discoverable for a missing host while the other link is up.
+    tmos_stop_task(hidEmuTaskId, SLOW_ADV_EVT);
+    s_adv_phase = links ? ADV_PHASE_OFF : ADV_PHASE_FAST;
+    if(!links)
+        tmos_start_task(hidEmuTaskId, SLOW_ADV_EVT, SLOW_ADV_DELAY);
+    uint8_t enable = links < DUAL_HOST_COUNT && !ADV_HOLD_OFF() && !s_low_batt_pending && !s_dual_quiesced;
+    GAPRole_SetParameter(GAPROLE_ADVERT_ENABLED, sizeof(enable), &enable);
+}
+
+static bool dual_setup_command_allowed(uint8_t cmd)
+{
+    switch(cmd) {
+    case IMMUROK_CMD_GET_STATUS:
+    case IMMUROK_CMD_GET_CONN_PARAMS:
+    case IMMUROK_CMD_PAIR_INIT:
+    case IMMUROK_CMD_PAIR_CONFIRM:
+    case IMMUROK_CMD_PAIR_STATUS:
+    case IMMUROK_CMD_CHALLENGE:
+    case IMMUROK_CMD_SLOT_STATUS:
+    case IMMUROK_CMD_FP_LIST:
+    case IMMUROK_CMD_ENROLL_START:
+    case IMMUROK_CMD_ENROLL_CANCEL:
+    case IMMUROK_CMD_DELETE_FP:
+        return true;
+    default:
+        return false;
+    }
+}
+#endif
+
 static void hidEmuStateCB(gapRole_States_t newState, gapRoleEvent_t *pEvent)
 {
+#ifdef IMMUROK_DUAL_HOST
+    if(g_dual_host_active && (newState & GAPROLE_STATE_ADV_MASK) != GAPROLE_STARTED) {
+        dual_gap_event(pEvent);
+        return;
+    }
+#endif
     switch(newState & GAPROLE_STATE_ADV_MASK)
     {
         case GAPROLE_STARTED:
@@ -5708,6 +6000,19 @@ static void hidEmuStateCB(gapRole_States_t newState, gapRoleEvent_t *pEvent)
             {
                 gapEstLinkReqEvent_t *event = (gapEstLinkReqEvent_t *)pEvent;
 
+#ifdef IMMUROK_DUAL_HOST
+                if(event->hdr.status != SUCCESS) return;
+                uint8_t slot = immurok_security_active_slot();
+                uint8_t other = slot == IMMUROK_SLOT_1 ? IMMUROK_SLOT_2 : IMMUROK_SLOT_1;
+                bool claimed = immurok_security_active_slot_paired();
+                if(!dual_peer_is_stable(event->devAddrType, event->devAddr) ||
+                   dual_peer_matches(other, event->devAddrType, event->devAddr) ||
+                   (claimed && !dual_peer_matches(slot, event->devAddrType, event->devAddr))) {
+                    PRINT("Dual setup: peer rejected type=%u\n", event->devAddrType);
+                    GAPRole_TerminateLink(event->connectionHandle);
+                    return;
+                }
+#endif
                 // get connection handle
                 hidEmuConnHandle = event->connectionHandle;
                 ImmurokService_SetConnHandle(event->connectionHandle);
@@ -5733,7 +6038,9 @@ static void hidEmuStateCB(gapRole_States_t newState, gapRoleEvent_t *pEvent)
                 tmos_memcpy(s_peer_addr, event->devAddr, 6);
                 s_peer_pending = 1;
                 s_peer_retries = 0;
+#ifndef IMMUROK_DUAL_HOST
                 tmos_start_task(hidEmuTaskId, PEER_RECORD_EVT, PEER_RECORD_FIRST_DELAY);
+#endif
                 tmos_start_task(hidEmuTaskId, START_PARAM_UPDATE_EVT, START_PARAM_UPDATE_EVT_DELAY);
                 // Cancel advertising cycle timer, mark as connected (not advertising)
                 tmos_stop_task(hidEmuTaskId, SLOW_ADV_EVT);
@@ -5807,6 +6114,12 @@ static void hidEmuStateCB(gapRole_States_t newState, gapRoleEvent_t *pEvent)
                 if(g_factory_case_open) led_blink_start_ex('R', 1600, 1600); else
 #endif
                 led_blink_start(adv_led_color());
+#endif
+#ifdef IMMUROK_DUAL_HOST
+                ImmurokService_HandleConnStatusCB(pEvent->linkTerminate.connectionHandle,
+                                                   LINKDB_STATUS_UPDATE_REMOVED);
+                immurok_security_pair_abort();
+                hidEmuConnHandle = GAP_CONNHANDLE_INIT;
 #endif
                 // Clear ALL session state for clean reconnect
                 s_pending_cmd = 0;
@@ -6235,6 +6548,14 @@ static void HidEmu_ImmurokCccChangeCB(uint8_t enabled)
 
 static void HidEmu_ImmurokCommandCB(uint16_t connHandle, uint8_t *pData, uint8_t len)
 {
+#ifdef IMMUROK_DUAL_HOST
+    if(g_dual_host_active) {
+        dual_command(connHandle, pData, len);
+        return;
+    }
+    if(connHandle != hidEmuConnHandle || !dual_encrypted(connHandle))
+        return;
+#endif
     static uint8_t rspBuf[IMMUROK_RSP_MAX_LEN];  // static: save 64B stack (only 512B total)
     uint8_t rspLen = 1;
 
@@ -6246,6 +6567,14 @@ static void HidEmu_ImmurokCommandCB(uint16_t connHandle, uint8_t *pData, uint8_t
 
     uint8_t cmd = pData[0];
     uint8_t payloadLen = pData[1];
+#ifdef IMMUROK_DUAL_HOST
+    if(immurok_security_pair_save_pending || !dual_setup_command_allowed(cmd) ||
+       (cmd == IMMUROK_CMD_PAIR_INIT && immurok_security_active_slot_paired())) {
+        rspBuf[0] = IMMUROK_RSP_UNKNOWN_CMD;
+        ImmurokService_SendResponse(rspBuf, 1);
+        return;
+    }
+#endif
 
 #ifdef TMOS_NESTED_DIAG
     g_nest_diag.cb_total++;
@@ -6916,6 +7245,10 @@ static void HidEmu_ImmurokCommandCB(uint16_t connHandle, uint8_t *pData, uint8_t
         {
             // Receive App compressed pubkey, start shared_secret via TMOS event
             if(immurok_security_pair_confirm(&pData[2]) == 0) {
+#ifdef IMMUROK_DUAL_HOST
+                s_pair_peer_type = s_peer_type;
+                memcpy(s_pair_peer, s_peer_addr, sizeof(s_pair_peer));
+#endif
                 tmos_set_event(hidEmuTaskId, FP_GATE_EXEC_EVT);
                 // No immediate response — response sent from TMOS event handler
                 return;

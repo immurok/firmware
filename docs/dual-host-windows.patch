@@ -1,0 +1,113 @@
+diff --git a/ImmurokCommon/Ble/ImmurokCommand.cs b/ImmurokCommon/Ble/ImmurokCommand.cs
+--- a/ImmurokCommon/Ble/ImmurokCommand.cs
++++ b/ImmurokCommon/Ble/ImmurokCommand.cs
+@@ -88,6 +88,7 @@
+ public static class NotifyOpcode
+ {
+     public const byte SignedFpMatch = 0x21;   // [0x21][page_id:2B LE][hmac:8B] = 11B
++    public const byte SignedScreenUnlock = 0x25; // Same layout, separate HMAC opcode.
+     public const byte FpMatchEvent  = 0x23;   // 1B
+     public const byte FpDiag        = 0x24;   // 8B：诊断模式下一次触摸的结局，见 Diagnostics/FpDiag.cs
+     public const byte EnrollProgress = 0x11;  // 4B
+diff --git a/ImmurokService/Security/ImmurokSecurity.cs b/ImmurokService/Security/ImmurokSecurity.cs
+--- a/ImmurokService/Security/ImmurokSecurity.cs
++++ b/ImmurokService/Security/ImmurokSecurity.cs
+@@ -1,5 +1,6 @@
+ using System.Security.Cryptography;
+ using System.Text;
++using ImmurokCommon.Ble;
+ using Microsoft.Extensions.Logging;
+ using Org.BouncyCastle.Asn1.Sec;
+ // 注意：不整体 using Org.BouncyCastle.Math.EC，避免其 ECPoint 与 System.Security.Cryptography.ECPoint 冲突。
+@@ -93,10 +94,19 @@
+     /// message = data[0..3]；expected = HMAC-SHA256(shared_key, message)[0..8]。
+     /// </summary>
+     public (ushort PageId, bool Valid) VerifyFingerprintMatch(ReadOnlySpan<byte> data)
++        => VerifyMatch(data, NotifyOpcode.SignedFpMatch);
++
++    public bool VerifyScreenUnlock(ReadOnlySpan<byte> data)
++    {
++        var (pageId, valid) = VerifyMatch(data, NotifyOpcode.SignedScreenUnlock);
++        return valid && pageId == 0;
++    }
++
++    private (ushort PageId, bool Valid) VerifyMatch(ReadOnlySpan<byte> data, byte opcode)
+     {
+-        if (data.Length != 11 || data[0] != 0x21)
++        if (data.Length != 11 || data[0] != opcode)
+         {
+-            _log.LogWarning("0x21 通知长度非法: {Len}", data.Length);
++            _log.LogWarning("Invalid signed notification 0x{Opcode:X2}, length {Len}", opcode, data.Length);
+             return (0, false);
+         }
+
+diff --git a/ImmurokService/Ble/BleManager.cs b/ImmurokService/Ble/BleManager.cs
+--- a/ImmurokService/Ble/BleManager.cs
++++ b/ImmurokService/Ble/BleManager.cs
+@@ -172,6 +172,7 @@
+
+     /// <summary>收到并通过 HMAC 验签的签名指纹匹配（0x21）。参数：pageId。</summary>
+     public event Action<ushort>? SignedFingerprintMatched;
++    public event Action? SignedScreenUnlockMatched;
+
+     /// <summary>
+     /// 设备的长按锁屏请求（0x23，手指在传感器上按住 ≥1.6s）。与 0x21 指纹匹配相互独立，
+@@ -1129,6 +1130,19 @@
+
+         switch (data[0])
+         {
++            case NotifyOpcode.SignedScreenUnlock:
++                if (_keyCheck == KeyCheck.Verified && _security.VerifyScreenUnlock(data))
++                {
++                    _log.LogInformation("Verified screen-only fingerprint match");
++                    _ = SendCommandAsync(ImmurokCommand.FpMatchAck, timeoutMs: 3000);
++                    SignedScreenUnlockMatched?.Invoke();
++                }
++                else
++                {
++                    _log.LogWarning("Rejected screen-only fingerprint match");
++                }
++                return;
++
+             case NotifyOpcode.SignedFpMatch when data.Length == 11:
+                 HandleSignedFpMatch(data);
+                 return;
+diff --git a/ImmurokService/Worker.cs b/ImmurokService/Worker.cs
+--- a/ImmurokService/Worker.cs
++++ b/ImmurokService/Worker.cs
+@@ -99,6 +99,7 @@
+         _dataDir.Apply();   // 数据目录 ACL 对账（安装包也设，谁先到都行）
+
+         _ble.SignedFingerprintMatched += OnSignedFingerprintMatched;
++        _ble.SignedScreenUnlockMatched += OnSignedScreenUnlockMatched;
+         _ble.ConnectionChanged += OnConnectionChanged;
+         _ble.LockRequested += OnLockRequested;
+         _pipe.Start();
+@@ -146,6 +147,7 @@
+         finally
+         {
+             _ble.SignedFingerprintMatched -= OnSignedFingerprintMatched;
++            _ble.SignedScreenUnlockMatched -= OnSignedScreenUnlockMatched;
+             _ble.ConnectionChanged -= OnConnectionChanged;
+             _ble.LockRequested -= OnLockRequested;
+         }
+@@ -158,6 +160,19 @@
+             _ = _sshAgent.RefreshIdentitiesAsync();
+     }
+
++    private void OnSignedScreenUnlockMatched()
++    {
++        try
++        {
++            if (_session.IsLocked())
++                TryUnlock();
++        }
++        catch (Exception ex)
++        {
++            _log.LogError(ex, "Screen-only fingerprint unlock failed");
++        }
++    }
++
+     private void OnSignedFingerprintMatched(ushort pageId)
+     {
+         try

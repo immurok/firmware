@@ -15,6 +15,7 @@
  */
 
 #include "CONFIG.h"
+#include "dual_host.h"
 #include "battservice.h"
 #include "scanparamservice.h"
 #include "devinfoservice.h"
@@ -302,6 +303,8 @@ void HidDev_RegisterReports(uint8_t numReports, hidRptMap_t *pRpt)
  */
 uint8_t HidDev_Report(uint8_t id, uint8_t type, uint8_t len, uint8_t *pData)
 {
+    if(g_dual_host_active)
+        return bleNotReady;
     // if connected
     if(hidDevGapState == GAPROLE_CONNECTED)
     {
@@ -781,6 +784,17 @@ static void hidDevDisconnected(void)
  */
 static void hidDevGapStateCB(gapRole_States_t newState, gapRoleEvent_t *pEvent)
 {
+    if(g_dual_host_active) {
+        if(pEvent && pEvent->gap.opcode == GAP_LINK_TERMINATED_EVENT) {
+            uint16_t conn = pEvent->linkTerminate.connectionHandle;
+            Batt_HandleConnStatusCB(conn, LINKDB_STATUS_UPDATE_REMOVED);
+            ScanParam_HandleConnStatusCB(conn, LINKDB_STATUS_UPDATE_REMOVED);
+            hidDevHandleConnStatusCB(conn, LINKDB_STATUS_UPDATE_REMOVED);
+        }
+        if(pHidDevCB && pHidDevCB->pfnStateChange)
+            pHidDevCB->pfnStateChange(newState, pEvent);
+        return;
+    }
     uint8_t param;
     // if connected
     if(newState == GAPROLE_CONNECTED)
@@ -848,6 +862,8 @@ static void hidDevGapStateCB(gapRole_States_t newState, gapRoleEvent_t *pEvent)
 static void hidDevParamUpdateCB(uint16_t connHandle, uint16_t connInterval,
                                 uint16_t connSlaveLatency, uint16_t connTimeout)
 {
+    if(g_dual_host_active)
+        return;
     // Interval: unit 1.25ms, Latency: events, Timeout: unit 10ms
     PRINT("Params updated: Interval=%d (%d.%02dms), Latency=%d, Timeout=%d (%dms)\n",
           connInterval,
@@ -957,6 +973,8 @@ static void hidDevParamUpdateCB(uint16_t connHandle, uint16_t connInterval,
  */
 static void hidDevPairStateCB(uint16_t connHandle, uint8_t state, uint8_t status)
 {
+    if(g_dual_host_active)
+        return;
     if(state == GAPBOND_PAIRING_STATE_COMPLETE)
     {
         if(status == SUCCESS)

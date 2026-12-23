@@ -31,6 +31,7 @@
 #include "immurok_ble_init.h"
 #include "slot_meta.h"
 #include "immurok_snv.h"
+#include "dual_host.h"
 
 // Defined in main.c
 extern __attribute__((aligned(4))) uint32_t MEM_BUF[BLE_MEMHEAP_SIZE / 4];
@@ -79,7 +80,9 @@ void immurok_BLEInit(uint8_t slot, const uint8_t mac[6])
     cfg.readFlashCB = Lib_Read_Flash;
     cfg.writeFlashCB = Lib_Write_Flash;
 #endif
-    cfg.ConnectNumber = (PERIPHERAL_MAX_CONNECTION & 3) | (CENTRAL_MAX_CONNECTION << 2);
+    uint8_t peripheral_count = g_dual_host_active ? DUAL_HOST_COUNT : PERIPHERAL_MAX_CONNECTION;
+    uint8_t central_count = g_dual_host_active ? 0 : CENTRAL_MAX_CONNECTION;
+    cfg.ConnectNumber = (peripheral_count & 3) | (central_count << 2);
     cfg.srandCB = SYS_GetSysTickCnt;
 #if(defined TEM_SAMPLE) && (TEM_SAMPLE == TRUE)
     cfg.tsCB = HAL_GetInterTempValue;

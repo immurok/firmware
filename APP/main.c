@@ -19,6 +19,14 @@
 #include "version.h"
 #include "fingerprint.h"
 #include "immurok_ble_init.h"
+#include "dual_host.h"
+#ifndef ROM_CFG_VERSION
+#define ROM_CFG_VERSION ROM_CFG_VERISON
+#endif
+#ifdef IMMUROK_DUAL_HOST
+#include "slot_meta.h"
+bool g_dual_host_active;
+#endif
 #include "immurok_slots.h"
 #include "hardware_pins.h"
 #include "factory_test.h"
@@ -319,7 +327,7 @@ int main(void)
     // chip id 低 8 位：9 = CH592A，SDK 的 SNV 写回调对它走整块 4KB 读改写，
     // 与按槽分区的 SNV（immurok_snv.h）冲突；真机上必须看到不是 9。
     PRINT("%s [fw:" FW_VERSION_STRING ".%04X build:%s %s chip:%02X]\n", VER_LIB, FW_BUILD_NUMBER,
-          __DATE__, __TIME__, (unsigned)((*(volatile uint32_t *)ROM_CFG_VERISON) & 0xFF));
+          __DATE__, __TIME__, (unsigned)((*(volatile uint32_t *)ROM_CFG_VERSION) & 0xFF));
     // 双主机：每个槽用不同的 BLE 地址，两台主机各自维护独立 bond。
     // 空白标记页 = 槽 1 = 出厂 MAC，与出货固件行为一致。
     // bond 存储（SNV）也按槽分区，见 immurok_snv.h。老设备两槽的 bond 都在
@@ -327,14 +335,27 @@ int main(void)
     // work_buf 的 1024 偏移当缓冲：immurok_slots_slot2_occupied() 自己用
     // 头 64B，两者不能重叠。
     {
-        uint8_t slot = immurok_slots_active();
         uint8_t slot_mac[6];
+#ifdef IMMUROK_DUAL_HOST
+        // Setup still uses one link and the switch finger. Both slots share
+        // one device address and bond store so each host can reconnect after
+        // the reboot that enables concurrent mode.
+        uint8_t peer[6];
+        g_dual_host_active = (slot_meta_flags() & SLOT_META_DUAL_PROVISIONED) == SLOT_META_DUAL_PROVISIONED
+                            && immurok_slots_slot2_occupied()
+                            && slot_meta_get_peer(IMMUROK_SLOT_1, NULL, peer) == 0
+                            && slot_meta_get_peer(IMMUROK_SLOT_2, NULL, peer) == 0;
+        immurok_ble_slot_mac(IMMUROK_SLOT_1, slot_mac);
+        immurok_BLEInit(IMMUROK_SLOT_1, slot_mac);
+#else
+        uint8_t slot = immurok_slots_active();
         int mig = immurok_snv_migrate(immurok_slots_slot2_occupied(),
                                       immurok_keystore_work_buf + 1024,
                                       sizeof(immurok_keystore_work_buf) - 1024);
         if(mig) PRINT("SNV migrate: %d\n", mig);
         immurok_ble_slot_mac(slot, slot_mac);
         immurok_BLEInit(slot, slot_mac);
+#endif
     }
     HAL_Init();
     // 32k 晶振的内置负载 / 驱动按 BOM 显式设置（LSE_LOAD_CAP 注释里有来龙去脉）。

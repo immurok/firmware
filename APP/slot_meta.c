@@ -104,20 +104,34 @@ void slot_meta_reset(void)
     EEPROM_ERASE(SLOT_META_ADDR, EEPROM_PAGE_SIZE);
 }
 
-int slot_meta_set_peer(uint8_t slot, uint8_t addr_type, const uint8_t addr[6])
+static int set_peer(uint8_t slot, uint8_t addr_type, const uint8_t addr[6], uint8_t flag)
 {
     int idx = meta_slot_index(slot);
     if (idx < 0) return -1;
     slot_meta_page_t p;
     meta_load(&p);
-    if (p.peer_valid[idx] && p.peer_type[idx] == addr_type &&
+    if ((p.flags & flag) == flag && p.peer_valid[idx] && p.peer_type[idx] == addr_type &&
         memcmp(p.peer_addr[idx], addr, 6) == 0)
         return 0;                       /* 无变化,不写 */
+    p.flags |= flag;
     p.peer_valid[idx] = 1;
     p.peer_type[idx]  = addr_type;
     memcpy(p.peer_addr[idx], addr, 6);
     return meta_store(&p);
 }
+
+int slot_meta_set_peer(uint8_t slot, uint8_t addr_type, const uint8_t addr[6])
+{
+    return set_peer(slot, addr_type, addr, 0);
+}
+
+#ifdef IMMUROK_DUAL_HOST
+int slot_meta_set_dual_peer(uint8_t slot, uint8_t addr_type, const uint8_t addr[6])
+{
+    uint8_t flag = slot == IMMUROK_SLOT_1 ? SLOT_META_FLAG_DUAL_SLOT_1 : SLOT_META_FLAG_DUAL_SLOT_2;
+    return set_peer(slot, addr_type, addr, flag);
+}
+#endif
 
 int slot_meta_get_peer(uint8_t slot, uint8_t *addr_type, uint8_t addr[6])
 {

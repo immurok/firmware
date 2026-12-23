@@ -4,7 +4,7 @@ CC      ?= cc
 CFLAGS  := -std=c11 -Wall -Wextra -Werror -g -O0 \
            -I. -I../APP/include -DIMMUROK_HOST_TEST
 SRC     := fake_eeprom.c
-TESTS   := test_smoke test_slots test_slot_meta test_snv test_tick test_fp_policy test_sha256 test_rng test_pair_policy test_totp test_ecc_ram_policy test_ecc_fast test_timeout_hold_policy
+TESTS   := test_dual_host test_smoke test_slots test_slot_meta test_snv test_tick test_fp_policy test_sha256 test_rng test_pair_policy test_totp test_ecc_ram_policy test_ecc_fast test_timeout_hold_policy
 
 .PHONY: all clean
 all: $(TESTS)
@@ -60,3 +60,6 @@ test_ecc_fast: test_ecc_fast.c test_ecc_fast_ref.c ../APP/immurok_ecc_fast.c ../
 
 clean:
 	rm -f $(TESTS) *.o
+
+test_dual_host: test_dual_host.c ../APP/dual_host.c
+	$(CC) $(CFLAGS) -o $@ $^
