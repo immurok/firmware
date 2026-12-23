@@ -1,6 +1,8 @@
 # Immurok dual-host unlock prototype
 
-Use the combined wired image in `dist/dual-host-unlock/` from this checkout. Use the two companion builds from the same directory. The revision and hashes are in `BUILD.txt` and `SHA256SUMS`. The companion patches in this directory are reviewable against the sibling repository revisions listed below.
+This handoff describes the original fixed-routing build at commit `d799656`. See [configurable fingerprint management](dual-host-management.md) for the current development branch.
+
+Use the combined wired image in `dist/dual-host-unlock/` from this checkout. Use the two companion builds from the same directory. The revision and hashes are in `BUILD.txt` and `SHA256SUMS`. The historical companion patches are available at the original wired prototype revision.
 
 ## What is enabled
 

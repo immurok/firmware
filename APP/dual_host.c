@@ -48,16 +48,24 @@ void dual_host_touch(dual_host_t *state)
     }
 }
 
-dual_host_session_t *dual_host_match_target(dual_host_t *state, unsigned finger)
+dual_host_session_t *dual_host_match_target(dual_host_t *state, unsigned slot)
 {
-    // Fingerprint indexes 0 and 1 belong to pairing slots 1 and 2.
-    if (finger >= DUAL_HOST_COUNT)
+    if (slot >= DUAL_HOST_COUNT)
         return NULL;
-    dual_host_session_t *session = &state->host[finger];
-    if (!state->touch_ready[finger] || !session->ready ||
-        session->generation != state->touch_generation[finger])
+    dual_host_session_t *session = &state->host[slot];
+    if (!state->touch_ready[slot] || !session->ready ||
+        session->generation != state->touch_generation[slot])
         return NULL;
     return session;
+}
+
+void dual_host_invalidate_touches(dual_host_t *state)
+{
+    for (unsigned i = 0; i < DUAL_HOST_COUNT; ++i) {
+        state->touch_ready[i] = false;
+        state->host[i].match_queued = false;
+        state->host[i].awaiting_ack = false;
+    }
 }
 
 bool dual_host_ack(dual_host_t *state, uint16_t conn)

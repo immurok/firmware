@@ -25,6 +25,10 @@
 #endif
 #ifdef IMMUROK_DUAL_HOST
 #include "slot_meta.h"
+#include "dual_config.h"
+#include "immurok_security.h"
+uint8_t g_dual_host_pair_slot;
+uint8_t g_dual_host_bitmap;
 bool g_dual_host_active;
 #ifdef IMMUROK_DUAL_HOST_OTA
 bool g_dual_host_recovery;
@@ -302,12 +306,6 @@ int main(void)
     // Sample it before starting BLE. Keep it held through the boot flash.
     BTN_SetMode(GPIO_ModeIN_PU);
     g_dual_host_recovery = BTN_ReadPin() == 0;
-    if(g_dual_host_recovery && immurok_slots_active() != IMMUROK_SLOT_1)
-        immurok_slots_set_active(IMMUROK_SLOT_1);
-    // Stock firmware must boot back into the slot that owns the shared
-    // address and bond store. Never accept an OTA if the marker failed.
-    if(immurok_slots_active() != IMMUROK_SLOT_1)
-        g_dual_host_recovery = false;
 #if HAS_RGB_LED
     if(g_dual_host_recovery) {
         DelayMs(150);
@@ -364,12 +362,47 @@ int main(void)
         // Setup still uses one link and the switch finger. Both slots share
         // one device address and bond store so each host can reconnect after
         // the reboot that enables concurrent mode.
-        uint8_t peer[6];
-        g_dual_host_active = (slot_meta_flags() & SLOT_META_DUAL_PROVISIONED) == SLOT_META_DUAL_PROVISIONED
-                            && immurok_slots_slot2_occupied()
-                            && slot_meta_get_peer(IMMUROK_SLOT_1, NULL, peer) == 0
-                            && slot_meta_get_peer(IMMUROK_SLOT_2, NULL, peer) == 0;
+        uint8_t peer[6], type;
+        uint8_t flags = slot_meta_flags();
+        dual_config_load();
+        if(!(flags & SLOT_META_DUAL_PROVISIONED) && dual_config_revision())
+            dual_config_reset();
+        immurok_security_init();
+        uint8_t revoked = dual_config_revoked();
+        for(uint8_t slot = IMMUROK_SLOT_1; slot <= IMMUROK_SLOT_2; ++slot) {
+            if((revoked & (1u << (slot - 1))) && immurok_security_slot_occupied(slot)) {
+                int result = immurok_security_slot_clear(slot);
 #ifdef IMMUROK_DUAL_HOST_OTA
+                if(result) g_dual_host_recovery = false;
+#endif
+                (void)result;
+            }
+        }
+        bool slot1 = !(revoked & 1) && immurok_security_slot_occupied(IMMUROK_SLOT_1) &&
+                     slot_meta_get_peer(IMMUROK_SLOT_1, &type, peer) == 0;
+        if(slot1 && !(flags & SLOT_META_FLAG_DUAL_SLOT_1)) {
+            // Stock wrote the peer only after link encryption. Preserve the
+            // existing key and bond and tag this configuration as adopted.
+            slot1 = slot_meta_set_dual_peer(IMMUROK_SLOT_1, type, peer) == 0;
+        }
+        bool slot2 = !(revoked & 2) && (flags & SLOT_META_FLAG_DUAL_SLOT_2) &&
+                     immurok_security_slot_occupied(IMMUROK_SLOT_2) &&
+                     slot_meta_get_peer(IMMUROK_SLOT_2, NULL, peer) == 0;
+        g_dual_host_bitmap = (slot1 ? 1 : 0) | (slot2 ? 2 : 0);
+        g_dual_host_pair_slot = dual_config_take_pair_window();
+#ifdef IMMUROK_DUAL_HOST_OTA
+        if(g_dual_host_recovery) g_dual_host_pair_slot = 0;
+#endif
+        uint8_t active = g_dual_host_pair_slot ? g_dual_host_pair_slot :
+                         (slot1 || !slot2 ? IMMUROK_SLOT_1 : IMMUROK_SLOT_2);
+        if(immurok_slots_active() != active) immurok_slots_set_active(active);
+        bool marker_ok = immurok_slots_active() == active;
+        if(!marker_ok) g_dual_host_pair_slot = 0;
+        immurok_security_load_active_slot();
+        g_dual_host_active = !g_dual_host_pair_slot && (slot1 || slot2);
+#ifdef IMMUROK_DUAL_HOST_OTA
+        // Stock rollback uses the compatible first-slot MAC and bond area.
+        if(!slot1 || !marker_ok) g_dual_host_recovery = false;
         if(g_dual_host_recovery) g_dual_host_active = false;
 #endif
         immurok_ble_slot_mac(IMMUROK_SLOT_1, slot_mac);

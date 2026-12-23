@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 enum { DUAL_HOST_COUNT = 2, DUAL_HOST_INVALID_CONN = 0xffff };
-enum { DUAL_HOST_REPLY_MAX = 9, DUAL_HOST_MATCH_LEN = 11 };
+enum { DUAL_HOST_REPLY_MAX = 29, DUAL_HOST_MATCH_LEN = 11 };
 
 typedef struct {
     uint16_t conn;
@@ -35,7 +35,8 @@ bool dual_host_connect(dual_host_t *state, unsigned slot, uint16_t conn);
 void dual_host_disconnect(dual_host_t *state, uint16_t conn);
 dual_host_session_t *dual_host_by_conn(dual_host_t *state, uint16_t conn);
 void dual_host_touch(dual_host_t *state);
-dual_host_session_t *dual_host_match_target(dual_host_t *state, unsigned finger);
+dual_host_session_t *dual_host_match_target(dual_host_t *state, unsigned slot);
+void dual_host_invalidate_touches(dual_host_t *state);
 bool dual_host_ack(dual_host_t *state, uint16_t conn);
 bool dual_host_ota_allowed(bool recovery, bool encrypted, uint16_t owner, uint16_t requester);
 bool dual_host_flush(dual_host_t *state, uint32_t now, uint32_t expiry, dual_send_fn send);
@@ -43,6 +44,8 @@ bool dual_host_flush(dual_host_t *state, uint32_t now, uint32_t expiry, dual_sen
 
 #ifdef IMMUROK_DUAL_HOST
 extern bool g_dual_host_active;
+extern uint8_t g_dual_host_pair_slot;
+extern uint8_t g_dual_host_bitmap;
 #else
 #define g_dual_host_active false
 #endif

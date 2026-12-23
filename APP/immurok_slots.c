@@ -156,8 +156,7 @@ const uint8_t *immurok_slots_slot2_key_ptr(void)
 int immurok_slots_slot2_clear(void)
 {
     WWDG_SetCounter(0);
-    EEPROM_ERASE(SLOT2_ADDR, EEPROM_PAGE_SIZE);
-    return 0;
+    return EEPROM_ERASE(SLOT2_ADDR, EEPROM_PAGE_SIZE) == 0 ? 0 : -1;
 }
 
 /* 曾有 PIN 登记状态页 0x6300（k_pin / ttl_boots / attempts_left）。

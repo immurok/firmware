@@ -124,6 +124,22 @@ static void replies_and_expiry(void)
     assert(sends[WIN] == 1 && sends[LINUX] == 1);
 }
 
+static void route_change_discards_the_old_touch_and_retry(void)
+{
+    setup();
+    dual_host_touch(&router);
+    queue_match(WIN);
+    queue_match(LINUX);
+    dual_host_invalidate_touches(&router);
+    assert(!dual_host_match_target(&router, WIN) && !dual_host_match_target(&router, LINUX));
+    assert(!dual_host_flush(&router, 1, 100, mock_send));
+    assert(sends[WIN] == 0 && sends[LINUX] == 0);
+    dual_host_touch(&router);
+    queue_match(LINUX);
+    assert(!dual_host_flush(&router, 2, 100, mock_send));
+    assert(sends[WIN] == 0 && sends[LINUX] == 1);
+}
+
 static void ota_requires_recovery_and_the_encrypted_owner(void)
 {
     assert(!dual_host_ota_allowed(false, true, WIN_CONN, WIN_CONN));
@@ -139,6 +155,7 @@ int main(void)
     disconnect_during_work(WIN);
     disconnect_during_work(LINUX);
     replies_and_expiry();
+    route_change_discards_the_old_touch_and_retry();
     ota_requires_recovery_and_the_encrypted_owner();
     puts("dual host: routing, disconnect/handle reuse, offline, replies, retry, ACK, expiry and OTA owner gate passed");
     return 0;

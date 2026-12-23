@@ -9,6 +9,9 @@
 #include "immurok_keystore.h"
 #include "immurok_slots.h"
 #include "slot_meta.h"
+#ifdef IMMUROK_DUAL_HOST
+#include "dual_config.h"
+#endif
 #include "CH59x_common.h"
 #include "CONFIG.h"
 #include "../LIB/sha256.h"
@@ -559,6 +562,9 @@ int immurok_security_factory_reset(void)
      * 后槽 2 仍持有旧密钥、标记页仍指向槽 2，设备会以槽 2 的 BLE 地址
      * 广播却没有任何主机认识它。 */
     immurok_slots_slot2_clear();
+#ifdef IMMUROK_DUAL_HOST
+    dual_config_reset();
+#endif
     slot_meta_reset();   /* 0x6300：两槽 gen 回 0、peer 清空 → 地址回出厂 MAC */
     immurok_slots_set_active(IMMUROK_SLOT_1);
     s_active_valid = false;

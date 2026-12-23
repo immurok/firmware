@@ -111,7 +111,7 @@ $(error DUAL_HOST_OTA=1 requires DUAL_HOST=1)
 endif
 endif
 ifeq ($(DUAL_HOST),1)
-C_SOURCES += $(APP_DIR)/dual_host.c
+C_SOURCES += $(APP_DIR)/dual_host.c $(APP_DIR)/dual_config.c
 DUAL_HOST_DEFINE = -DIMMUROK_DUAL_HOST
 ifeq ($(DUAL_HOST_OTA),1)
 DUAL_HOST_DEFINE += -DIMMUROK_DUAL_HOST_OTA

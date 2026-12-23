@@ -1,5 +1,7 @@
 # Dual-host prototype with GUI recovery
 
+This handoff describes the fixed-routing OTA prototype at `8456c0e`. See [configurable fingerprint management](dual-host-management.md) for current changes to the recovery prerequisites.
+
 This optional VER6 build keeps the stock v2 OTA verifier and adds a one-link recovery boot mode. Both hosts can use the existing screen unlock prototype on normal boots. OTA reads and writes are admitted only after a recovery boot and only on its encrypted Windows slot 1 connection. The existing GUI upload protocol stays the same. The wired prototype and default stock build remain separate configurations.
 
 ## Candidate and stock recovery

@@ -102,6 +102,7 @@ static immurokServiceCBs_t *immurokServiceCBs = NULL;
 
 // Connection handle for notifications
 static uint16_t immurokConnHandle = INVALID_CONNHANDLE;
+static void ImmurokService_ClearPending(void);
 
 /*********************************************************************
  * @fn      immurok_ReadAttrCB
@@ -223,6 +224,9 @@ bStatus_t ImmurokService_RegisterAppCBs(immurokServiceCBs_t *appCBs)
  */
 void ImmurokService_SetConnHandle(uint16_t connHandle)
 {
+    if(g_dual_host_active && immurokConnHandle != connHandle)
+        // Drop a deferred sensor reply before changing its owner.
+        ImmurokService_ClearPending();
     immurokConnHandle = connHandle;
 }
 
@@ -260,9 +264,17 @@ void ImmurokService_SetConnHandle(uint16_t connHandle)
 static uint8_t s_rsp_pending_len = 0;   // 非 0：immurokRspValue 里那条还没发出去
 static uint8_t s_rsp_retry_left = 0;
 
+static void ImmurokService_ClearPending(void)
+{
+    s_rsp_pending_len = 0;
+}
+
 static uint8_t rsp_link_ready(void)
 {
     if(immurokConnHandle == INVALID_CONNHANDLE)
+        return 0;
+    if(g_dual_host_active &&
+       (!linkDB_Up(immurokConnHandle) || !linkDB_State(immurokConnHandle, LINK_ENCRYPTED)))
         return 0;
     return (GATTServApp_ReadCharCfg(immurokConnHandle, immurokRspCCC) & GATT_CLIENT_CFG_NOTIFY) != 0;
 }
@@ -335,7 +347,9 @@ bStatus_t ImmurokService_SendTo(uint16_t conn, const uint8_t *data, uint8_t len)
 
 bStatus_t ImmurokService_SendResponse(uint8_t *pData, uint8_t len)
 {
-    if(g_dual_host_active)
+    if(g_dual_host_active &&
+       (immurokConnHandle == INVALID_CONNHANDLE ||
+        !linkDB_Up(immurokConnHandle) || !linkDB_State(immurokConnHandle, LINK_ENCRYPTED)))
         return bleNotReady;
     bStatus_t status;
 

@@ -52,6 +52,8 @@ extern "C" {
 //   code: FP_DIAG_*（见 hidkbd.c）；ack: 模组原始确认码；ms: 触摸起算的耗时
 #define IMMUROK_NTF_FP_DIAG         0x24
 #define IMMUROK_NTF_SCREEN_UNLOCK   0x25  // signed match, screen only
+#define IMMUROK_CMD_ROUTE_READ      0x50
+#define IMMUROK_CMD_ROUTE_WRITE     0x51
 // MCU → App. No payload. App decides based on current screen state:
 //   locked   → ignore (in case it follows a 0x21 unlock notify)
 //   unlocked → trigger system lock (drop preceding 0x21 if any)
