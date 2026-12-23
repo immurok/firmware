@@ -37,6 +37,7 @@ dual_host_session_t *dual_host_by_conn(dual_host_t *state, uint16_t conn);
 void dual_host_touch(dual_host_t *state);
 dual_host_session_t *dual_host_match_target(dual_host_t *state, unsigned finger);
 bool dual_host_ack(dual_host_t *state, uint16_t conn);
+bool dual_host_ota_allowed(bool recovery, bool encrypted, uint16_t owner, uint16_t requester);
 bool dual_host_flush(dual_host_t *state, uint32_t now, uint32_t expiry, dual_send_fn send);
 
 
@@ -44,6 +45,10 @@ bool dual_host_flush(dual_host_t *state, uint32_t now, uint32_t expiry, dual_sen
 extern bool g_dual_host_active;
 #else
 #define g_dual_host_active false
+#endif
+
+#ifdef IMMUROK_DUAL_HOST_OTA
+extern bool g_dual_host_recovery;
 #endif
 
 #endif

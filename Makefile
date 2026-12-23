@@ -105,9 +105,17 @@ endif
 HW_VER ?= 6
 
 BLE_MEMHEAP = 5632
+ifeq ($(DUAL_HOST_OTA),1)
+ifneq ($(DUAL_HOST),1)
+$(error DUAL_HOST_OTA=1 requires DUAL_HOST=1)
+endif
+endif
 ifeq ($(DUAL_HOST),1)
 C_SOURCES += $(APP_DIR)/dual_host.c
 DUAL_HOST_DEFINE = -DIMMUROK_DUAL_HOST
+ifeq ($(DUAL_HOST_OTA),1)
+DUAL_HOST_DEFINE += -DIMMUROK_DUAL_HOST_OTA
+endif
 # Limit queued ATT buffers to offset the second connection and session state.
 BLE_BUFF_MAX_LEN = 128
 else
@@ -250,7 +258,7 @@ $(BUILD_DIR)/immurok_ecc_fast.o: CFLAGS += -fno-tree-loop-distribute-patterns
 
 # Track build flags — auto-clean when flags change
 BUILD_FLAGS_FILE = $(BUILD_DIR)/.build_flags
-CURRENT_FLAGS = $(BUILD_MODE) HW_VER=$(HW_VER) FW=$(FW_VERSION) DUAL_HOST=$(DUAL_HOST) TEST_DEFS=$(TEST_DEFS)
+CURRENT_FLAGS = $(BUILD_MODE) HW_VER=$(HW_VER) FW=$(FW_VERSION) DUAL_HOST=$(DUAL_HOST) DUAL_HOST_OTA=$(DUAL_HOST_OTA) TEST_DEFS=$(TEST_DEFS)
 $(shell mkdir -p $(BUILD_DIR))
 $(shell if [ ! -f $(BUILD_FLAGS_FILE) ] || [ "$$(cat $(BUILD_FLAGS_FILE))" != "$(CURRENT_FLAGS)" ]; then \
 	rm -f $(BUILD_DIR)/*.o; \

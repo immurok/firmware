@@ -554,6 +554,9 @@ static uint8_t s_ble_connected = 0;
 #ifdef IMMUROK_DUAL_HOST
 static dual_host_t s_dual;
 static bool s_dual_quiesced;
+#ifdef IMMUROK_DUAL_HOST_OTA
+static bool s_wait_recovery_button_release;
+#endif
 static uint8_t s_pair_peer[6];
 static uint8_t s_pair_peer_type;
 static bool dual_flush(void);
@@ -1344,6 +1347,12 @@ static uint16_t LED_ProcessEvent(uint8_t task_id, uint16_t events)
 
     if(events & LOCK_HOLD_EVT)
     {
+#ifdef IMMUROK_DUAL_HOST_OTA
+        if(g_dual_host_recovery) {
+            s_lock_pending = 0;
+            return events ^ LOCK_HOLD_EVT;
+        }
+#endif
 #ifdef IMMUROK_DUAL_HOST
         if(g_dual_host_active) {
             s_lock_pending = 0;
@@ -2049,9 +2058,9 @@ void HidEmu_Init()
     };
     ImmurokService_RegisterAppCBs(&immurokCBs);
 
-    // The prototype is wired-flash-only. The OTA profile and its single-link
-    // write state are available in the default firmware build.
-#ifndef IMMUROK_DUAL_HOST
+    // Stock provides OTA on its single link. The OTA prototype exposes the
+    // same service but admits reads and writes only during single-link recovery.
+#if !defined(IMMUROK_DUAL_HOST) || defined(IMMUROK_DUAL_HOST_OTA)
     OTAProfile_AddService(OTAPROFILE_SERVICE);
 
     // Register OTA callbacks
@@ -2071,6 +2080,11 @@ void HidEmu_Init()
 
     // Setup a delayed profile startup
     tmos_set_event(hidEmuTaskId, START_DEVICE_EVT);
+#ifdef IMMUROK_DUAL_HOST_OTA
+    s_wait_recovery_button_release = g_dual_host_recovery;
+    if(s_wait_recovery_button_release)
+        tmos_set_event(hidEmuTaskId, BUTTON_SCAN_EVT);
+#endif
 }
 
 #if HAS_TAMPER_DETECT
@@ -2546,6 +2560,14 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
 
     if(events & BUTTON_SCAN_EVT)
     {
+#ifdef IMMUROK_DUAL_HOST_OTA
+        if(s_wait_recovery_button_release) {
+            s_wait_recovery_button_release = BTN_ReadPin() == 0;
+            if(s_wait_recovery_button_release)
+                tmos_start_task(hidEmuTaskId, BUTTON_SCAN_EVT, BUTTON_SCAN_INTERVAL);
+            return events ^ BUTTON_SCAN_EVT;
+        }
+#endif
         if(s_ota_active) return (events ^ BUTTON_SCAN_EVT);
 
         if(s_adv_phase == ADV_PHASE_LOW_BATT)
@@ -3875,6 +3897,11 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
                         dual_match(page_id);
                     break;
                 }
+#endif
+#ifdef IMMUROK_DUAL_HOST_OTA
+                // Recovery must maintain slot 1 until reboot.
+                if(g_dual_host_recovery)
+                    break;
 #endif
                 if(page_id == FP_SWITCH_SLOT && !fp_diag_active()) {
                     uint8_t target = (immurok_security_active_slot() == IMMUROK_SLOT_1)
@@ -5751,8 +5778,16 @@ static bool dual_peer_matches(uint8_t slot, uint8_t type, const uint8_t addr[6])
 
 static bool dual_encrypted(uint16_t conn)
 {
-    return linkDB_Up(conn) && linkDB_State(conn, LINK_ENCRYPTED);
+    return conn != INVALID_CONNHANDLE && linkDB_Up(conn) && linkDB_State(conn, LINK_ENCRYPTED);
 }
+
+#ifdef IMMUROK_DUAL_HOST_OTA
+bool ImmurokApp_OtaLinkAllowed(uint16_t conn)
+{
+    bool recovery = g_dual_host_recovery && !g_dual_host_active && s_ble_connected;
+    return dual_host_ota_allowed(recovery, dual_encrypted(conn), hidEmuConnHandle, conn);
+}
+#endif
 
 static void dual_link_removed(uint16_t conn, uint8_t change)
 {
@@ -6181,6 +6216,13 @@ static void hidEmuStateCB(gapRole_States_t newState, gapRoleEvent_t *pEvent)
                 // Skips conn-param restore inside ota_abort_to_idle since we're
                 // already disconnected — s_ble_connected = 0 above.
                 ota_abort_to_idle();
+#ifdef IMMUROK_DUAL_HOST_OTA
+                if(g_dual_host_recovery) {
+                    s_ota_verify_pending = 0;
+                    s_ota_reboot_pending = 0;
+                    OTAProfile_ClearPending();
+                }
+#endif
                 tmos_memset(&s_ota_sec, 0, sizeof(s_ota_sec));
                 s_ota_verify_status = 0;
                 tmos_stop_task(hidEmuTaskId, START_PARAM_UPDATE_EVT);
@@ -6567,6 +6609,22 @@ static void HidEmu_ImmurokCommandCB(uint16_t connHandle, uint8_t *pData, uint8_t
 
     uint8_t cmd = pData[0];
     uint8_t payloadLen = pData[1];
+#ifdef IMMUROK_DUAL_HOST_OTA
+    if(g_dual_host_recovery) {
+        switch(cmd) {
+        case IMMUROK_CMD_GET_STATUS:
+        case IMMUROK_CMD_GET_CONN_PARAMS:
+        case IMMUROK_CMD_PAIR_STATUS:
+        case IMMUROK_CMD_CHALLENGE:
+        case IMMUROK_CMD_SLOT_STATUS:
+            break;
+        default:
+            rspBuf[0] = IMMUROK_RSP_UNKNOWN_CMD;
+            ImmurokService_SendResponse(rspBuf, 1);
+            return;
+        }
+    }
+#endif
 #ifdef IMMUROK_DUAL_HOST
     if(immurok_security_pair_save_pending || !dual_setup_command_allowed(cmd) ||
        (cmd == IMMUROK_CMD_PAIR_INIT && immurok_security_active_slot_paired())) {
@@ -7919,6 +7977,11 @@ static void ota_kick_timeout(void)
 static void ota_abort_to_idle(void)
 {
     if(!s_ota_active) return;
+#ifdef IMMUROK_DUAL_HOST_OTA
+    s_ota_verify_pending = 0;
+    s_ota_reboot_pending = 0;
+    OTAProfile_ClearPending();
+#endif
 
     PRINT("OTA: abort to idle\n");
     s_ota_active = 0;
@@ -8354,6 +8417,30 @@ static void OTA_IAPWriteData(uint8_t paramID, uint8_t *pData, uint8_t len)
     if(g_qc_running)
     {
         PRINT("OTA write: rejected (qc test)\n");
+        return;
+    }
+#endif
+
+#ifdef IMMUROK_DUAL_HOST_OTA
+    // Check received lengths before the stock parser reads declared sizes.
+    if(len < 2) return;
+    uint16_t payload_len = pData[1];
+    switch(pData[0]) {
+    case CMD_IAP_PROM:
+    case CMD_IAP_VERIFY:
+        if(payload_len == 0 || payload_len + 4 != len) return;
+        break;
+    case CMD_IAP_HEADER:
+        if(payload_len != IMFW_HEADER_SIZE || payload_len + 2 != len) return;
+        break;
+    case CMD_IAP_ERASE:
+        if(len != 6) return;
+        break;
+    case CMD_IAP_INFO:
+    case CMD_IAP_END:
+        break;
+    default:
+        OTA_IAP_SendStatus(0xFE);
         return;
     }
 #endif

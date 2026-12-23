@@ -61,6 +61,10 @@ void immurok_BLEInit(uint8_t slot, const uint8_t mac[6])
     cfg.MEMAddr = (uint32_t)MEM_BUF;
     cfg.MEMLen = (uint32_t)BLE_MEMHEAP_SIZE;
     cfg.BufMaxLen = (uint32_t)BLE_BUFF_MAX_LEN;
+#ifdef IMMUROK_DUAL_HOST_OTA
+    if(g_dual_host_recovery)
+        cfg.BufMaxLen = 251;  // Stock OTA packet and MTU budget.
+#endif
     cfg.BufNumber = (uint32_t)BLE_BUFF_NUM;
     cfg.TxNumEvent = (uint32_t)BLE_TX_NUM_EVENT;
     cfg.TxPower = (uint32_t)BLE_TX_POWER;

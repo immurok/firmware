@@ -69,6 +69,11 @@ bool dual_host_ack(dual_host_t *state, uint16_t conn)
     return true;
 }
 
+bool dual_host_ota_allowed(bool recovery, bool encrypted, uint16_t owner, uint16_t requester)
+{
+    return recovery && encrypted && owner != DUAL_HOST_INVALID_CONN && requester == owner;
+}
+
 bool dual_host_flush(dual_host_t *state, uint32_t now, uint32_t expiry, dual_send_fn send)
 {
     bool pending = false;

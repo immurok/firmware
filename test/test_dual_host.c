@@ -124,12 +124,22 @@ static void replies_and_expiry(void)
     assert(sends[WIN] == 1 && sends[LINUX] == 1);
 }
 
+static void ota_requires_recovery_and_the_encrypted_owner(void)
+{
+    assert(!dual_host_ota_allowed(false, true, WIN_CONN, WIN_CONN));
+    assert(!dual_host_ota_allowed(true, false, WIN_CONN, WIN_CONN));
+    assert(!dual_host_ota_allowed(true, true, WIN_CONN, LINUX_CONN));
+    assert(!dual_host_ota_allowed(true, true, DUAL_HOST_INVALID_CONN, DUAL_HOST_INVALID_CONN));
+    assert(dual_host_ota_allowed(true, true, WIN_CONN, WIN_CONN));
+}
+
 int main(void)
 {
     both_waiting_and_ack();
     disconnect_during_work(WIN);
     disconnect_during_work(LINUX);
     replies_and_expiry();
-    puts("dual host: routing, disconnect/handle reuse, offline, replies, retry, ACK and expiry passed");
+    ota_requires_recovery_and_the_encrypted_owner();
+    puts("dual host: routing, disconnect/handle reuse, offline, replies, retry, ACK, expiry and OTA owner gate passed");
     return 0;
 }

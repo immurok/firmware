@@ -26,6 +26,9 @@
 #ifdef IMMUROK_DUAL_HOST
 #include "slot_meta.h"
 bool g_dual_host_active;
+#ifdef IMMUROK_DUAL_HOST_OTA
+bool g_dual_host_recovery;
+#endif
 #endif
 #include "immurok_slots.h"
 #include "hardware_pins.h"
@@ -294,6 +297,27 @@ int main(void)
     LED_BLUE_Off();
 #endif
 
+#ifdef IMMUROK_DUAL_HOST_OTA
+    // The external user button is distinct from the internal ISP BOOT pad.
+    // Sample it before starting BLE. Keep it held through the boot flash.
+    BTN_SetMode(GPIO_ModeIN_PU);
+    g_dual_host_recovery = BTN_ReadPin() == 0;
+    if(g_dual_host_recovery && immurok_slots_active() != IMMUROK_SLOT_1)
+        immurok_slots_set_active(IMMUROK_SLOT_1);
+    // Stock firmware must boot back into the slot that owns the shared
+    // address and bond store. Never accept an OTA if the marker failed.
+    if(immurok_slots_active() != IMMUROK_SLOT_1)
+        g_dual_host_recovery = false;
+#if HAS_RGB_LED
+    if(g_dual_host_recovery) {
+        DelayMs(150);
+        LED_BLUE_On();
+        DelayMs(200);
+        LED_BLUE_Off();
+    }
+#endif
+#endif
+
     // Initialize fingerprint module
     extern uint16_t g_cached_fp_bitmap;
     int fp_ret = fp_init();
@@ -345,6 +369,9 @@ int main(void)
                             && immurok_slots_slot2_occupied()
                             && slot_meta_get_peer(IMMUROK_SLOT_1, NULL, peer) == 0
                             && slot_meta_get_peer(IMMUROK_SLOT_2, NULL, peer) == 0;
+#ifdef IMMUROK_DUAL_HOST_OTA
+        if(g_dual_host_recovery) g_dual_host_active = false;
+#endif
         immurok_ble_slot_mac(IMMUROK_SLOT_1, slot_mac);
         immurok_BLEInit(IMMUROK_SLOT_1, slot_mac);
 #else
