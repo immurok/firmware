@@ -167,6 +167,11 @@ uint8_t dual_config_validate(uint16_t rev, uint8_t op, uint8_t index,
 {
     if (rev != dual_config_revision())
         return DUAL_CONFIG_STALE;
+    if (op == DUAL_DELETE_FINGER) {
+        uint8_t bit = index < DUAL_FINGER_COUNT ? 1u << index : 0;
+        return !len && bit && (fingers & bit) && (fingers & 0x1f & ~bit)
+            ? DUAL_CONFIG_OK : DUAL_CONFIG_INVALID;
+    }
     if (op == DUAL_SET_ROUTE || op == DUAL_SET_NAME) {
         if (index >= DUAL_FINGER_COUNT || !(fingers & (1u << index)))
             return DUAL_CONFIG_INVALID;

@@ -12,6 +12,7 @@ typedef struct {
     uint16_t generation;
     bool ready;
     bool ready_on_reply;
+    bool self_unlink_committed;
     uint8_t reply_len;
     uint8_t reply[DUAL_HOST_REPLY_MAX];
     uint8_t match[DUAL_HOST_MATCH_LEN];

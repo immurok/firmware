@@ -56,6 +56,7 @@ extern "C" {
 #define IMMUROK_CMD_ROUTE_WRITE     0x51
 #define IMMUROK_CMD_CREDENTIAL_CONFIRM 0x52
 #define IMMUROK_CMD_MANAGEMENT_CANCEL  0x53
+#define IMMUROK_CANCEL_UNLINK_COMMITTED 0x01
 // MCU → App. No payload. App decides based on current screen state:
 //   locked   → ignore (in case it follows a 0x21 unlock notify)
 //   unlocked → trigger system lock (drop preceding 0x21 if any)

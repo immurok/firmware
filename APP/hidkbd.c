@@ -5991,10 +5991,7 @@ static bool dual_sensor_command(uint16_t conn, const uint8_t *data, uint8_t len)
         return false;
     switch(data[0]) {
     case IMMUROK_CMD_ENROLL_START:
-    case IMMUROK_CMD_DELETE_FP:
         return data[1] == 1 && data[2] < DUAL_FINGER_COUNT &&
-               (data[0] != IMMUROK_CMD_DELETE_FP ||
-                (fp_user_bitmap() & 0x1f & ~(1u << data[2]))) &&
                !s_search_active && !s_wait_finger_lift && !TOUCH_ReadPin() && dual_manager_claim(conn);
     case IMMUROK_CMD_ENROLL_CANCEL:
     case IMMUROK_CMD_GATE_CANCEL:
@@ -6069,6 +6066,12 @@ static void dual_manage_commit(void)
     uint8_t status = dual_config_validate(BUILD_UINT16(p[0], p[1]), op, index,
                                           p + 4, len - 4, dual_occupied(), fp_user_bitmap());
     if(status == DUAL_CONFIG_OK) {
+        if(op == DUAL_DELETE_FINGER) {
+            s_pending_payload_len = 0;
+            s_deferred_delete_id = index;
+            tmos_start_task(hidEmuTaskId, FP_GATE_EXEC_EVT, 16);
+            return;
+        }
         // A pre-prototype slot 2 may have an application key for its old
         // Bluetooth address. An authorized add replaces that incompatible key.
         if(op == DUAL_ADD && immurok_security_slot_occupied(index) &&
@@ -6080,6 +6083,8 @@ static void dual_manage_commit(void)
             dual_host_invalidate_touches(&s_dual);
             g_dual_host_bitmap &= ~(1u << (index - 1));
             s_dual_drop_slot = index;
+            if(s_dual.host[index - 1].conn == conn)
+                s_dual.host[index - 1].self_unlink_committed = true;
             // A durable revoke blocks this host even if the key erase
             // needs to be retried at the next boot.
             immurok_security_slot_clear(index);
@@ -6129,8 +6134,18 @@ static void dual_command(uint16_t conn, const uint8_t *data, uint8_t len)
     uint8_t *reply = session->reply;
     uint8_t reply_len = 1;
     uint8_t slot = session - s_dual.host + 1;
-    if(!(dual_occupied() & (1u << (slot - 1))))
+    if(!(dual_occupied() & (1u << (slot - 1)))) {
+        // A revoked link may only learn the result of its own completed unlink.
+        if(session->self_unlink_committed && len == 2 &&
+           data[0] == IMMUROK_CMD_MANAGEMENT_CANCEL && data[1] == 0) {
+            session->reply[0] = IMMUROK_CMD_MANAGEMENT_CANCEL;
+            session->reply[1] = IMMUROK_CANCEL_UNLINK_COMMITTED;
+            session->reply_len = 2;
+            session->reply_tick = TMOS_GetSystemClock();
+            ImmurokApp_RspDeferred();
+        }
         return;
+    }
 
     if(len < 2 || len != 2 + data[1]) {
         reply[0] = IMMUROK_RSP_INVALID_PARAM;
@@ -6225,7 +6240,8 @@ static void dual_command(uint16_t conn, const uint8_t *data, uint8_t len)
         case IMMUROK_CMD_MANAGEMENT_CANCEL:
             // A tagged reply is a boundary: do not acknowledge while an older
             // terminal reply for this link can still be sent afterwards.
-            if(conn == s_dual_manager && (s_dual_commit || ImmurokService_FlushPending(0)))
+            if(conn == s_dual_manager &&
+               (s_dual_commit || s_deferred_delete_id != 0xff || ImmurokService_FlushPending(0)))
                 return;
             reply[0] = IMMUROK_CMD_MANAGEMENT_CANCEL;
             reply[1] = IMMUROK_RSP_BUSY;

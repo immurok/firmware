@@ -65,6 +65,9 @@ int main(void)
     dual_config_load();
     assert(dual_config_revision() == rev + 1);
     assert(dual_config_validate(rev, DUAL_SET_ROUTE, 0, &one, 1, 3, 1) == DUAL_CONFIG_STALE);
+    assert(dual_config_validate(rev, DUAL_DELETE_FINGER, 0, NULL, 0, 3, 3) == DUAL_CONFIG_STALE);
+    assert(dual_config_validate(rev + 1, DUAL_DELETE_FINGER, 0, NULL, 0, 3, 1) == DUAL_CONFIG_INVALID);
+    assert(dual_config_validate(rev + 1, DUAL_DELETE_FINGER, 0, NULL, 0, 3, 3) == DUAL_CONFIG_OK);
     dual_config_reset();
     dual_config_load();
     assert(dual_config_revision() == 0);
