@@ -150,6 +150,8 @@ static bool valid_name(const uint8_t *text, uint8_t len)
         if (i + extra > len)
             return false;
         uint8_t next = text[i];
+        if (first == 0xc2 && next >= 0x80 && next <= 0x9f)
+            return false;
         if ((first == 0xe0 && next < 0xa0) || (first == 0xed && next >= 0xa0) ||
             (first == 0xf0 && next < 0x90) || (first == 0xf4 && next >= 0x90))
             return false;
@@ -168,7 +170,9 @@ uint8_t dual_config_validate(uint16_t rev, uint8_t op, uint8_t index,
     if (op == DUAL_SET_ROUTE || op == DUAL_SET_NAME) {
         if (index >= DUAL_FINGER_COUNT || !(fingers & (1u << index)))
             return DUAL_CONFIG_INVALID;
-        bool valid = op == DUAL_SET_ROUTE ? len == 1 && data[0] <= 2 : valid_name(data, len);
+        bool valid = op == DUAL_SET_ROUTE
+            ? len == 1 && (data[0] == 0 || (data[0] <= 2 && (hosts & (1u << (data[0] - 1)))))
+            : valid_name(data, len);
         return valid ? DUAL_CONFIG_OK : DUAL_CONFIG_INVALID;
     }
     if (index < 1 || index > 2 || len)
@@ -180,7 +184,13 @@ uint8_t dual_config_validate(uint16_t rev, uint8_t op, uint8_t index,
     return valid ? DUAL_CONFIG_OK : DUAL_CONFIG_INVALID;
 }
 
-uint8_t dual_config_update(uint8_t op, uint8_t index, const uint8_t *data, uint8_t len)
+static void clear_finger(uint8_t finger)
+{
+    record.routes[finger] = 0;
+    memset(record.names[finger], 0, DUAL_NAME_MAX);
+}
+
+uint8_t dual_config_update(uint8_t op, uint8_t index, const uint8_t *data, uint8_t len, uint8_t fingers)
 {
     switch (op) {
     case DUAL_SET_ROUTE:
@@ -191,9 +201,17 @@ uint8_t dual_config_update(uint8_t op, uint8_t index, const uint8_t *data, uint8
         memcpy(record.names[index], data, len);
         break;
     case DUAL_RESTORE:
+        for (uint8_t finger = 0; finger < DUAL_FINGER_COUNT; ++finger)
+            if (!(fingers & (1u << finger)))
+                clear_finger(finger);
         record.dormant &= ~(1u << (index - 1));
         break;
     case DUAL_ADD:
+        // Older concurrent builds allowed assignments to an empty slot.
+        // A new pairing must not activate any of those assignments.
+        for (uint8_t finger = 0; finger < DUAL_FINGER_COUNT; ++finger)
+            if (record.routes[finger] == index)
+                record.dormant |= 1u << (index - 1);
         record.pair_window = index;
         break;
     case DUAL_UNLINK:
@@ -210,8 +228,9 @@ bool dual_config_forget_finger(uint8_t finger)
 {
     if (finger >= DUAL_FINGER_COUNT)
         return false;
-    record.routes[finger] = 0;
-    memset(record.names[finger], 0, DUAL_NAME_MAX);
+    if (!record.routes[finger] && !record.names[finger][0])
+        return true;
+    clear_finger(finger);
     return store();
 }
 

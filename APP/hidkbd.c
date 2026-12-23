@@ -556,6 +556,7 @@ static uint8_t s_ble_connected = 0;
 static dual_host_t s_dual;
 static uint16_t s_dual_manager = INVALID_CONNHANDLE;
 static uint16_t s_dual_touch_manager = INVALID_CONNHANDLE;
+static bool s_dual_touch_for_management;
 static bool s_dual_commit;
 static void dual_manage_commit(void);
 static void dual_drop_link(void);
@@ -2965,7 +2966,9 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
                 if(g_dual_host_active) {
                     dual_manager_release();
                     s_dual_touch_manager = s_dual_manager;
-                    dual_host_touch(&s_dual);
+                    s_dual_touch_for_management = s_dual_manager != INVALID_CONNHANDLE;
+                    if(!s_dual_touch_for_management)
+                        dual_host_touch(&s_dual);
                 }
 #endif
                 // Block further touch events until finger is lifted
@@ -3963,7 +3966,7 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
                     if(!s_pending_cmd) {
                         if(s_dual_manager == INVALID_CONNHANDLE || !s_dual_commit) {
                             dual_manager_release();
-                            if(s_dual_manager == INVALID_CONNHANDLE)
+                            if(!s_dual_touch_for_management && s_dual_manager == INVALID_CONNHANDLE)
                                 dual_match(page_id);
                         }
                         break;
@@ -4094,6 +4097,11 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
                     uint8_t rspBuf[2];
                     switch(cmd) {
 #ifdef IMMUROK_DUAL_HOST
+                    case IMMUROK_CMD_CREDENTIAL_CONFIRM:
+                        rspBuf[0] = IMMUROK_CMD_CREDENTIAL_CONFIRM;
+                        rspBuf[1] = IMMUROK_RSP_OK;
+                        ImmurokService_SendResponse(rspBuf, 2);
+                        break;
                     case IMMUROK_CMD_ROUTE_WRITE:
                         s_dual_commit = true;
                         tmos_set_event(s_led_task_id, DUAL_COMMIT_EVT);
@@ -4936,6 +4944,13 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
             params[2] = page & 0xFF;            // page_id low
 
             if(s_enroll_substate == 0) {
+#ifdef IMMUROK_DUAL_HOST
+                // Clear old metadata durably before a new template can use this slot.
+                if(g_dual_host_active && !dual_config_forget_finger(s_enroll_page_id)) {
+                    enroll_finish();
+                    break;
+                }
+#endif
                 fp_parser_reset();
                 fp_send_cmd(0x06, params, 3);
                 s_enroll_substate = 1;
@@ -5255,15 +5270,8 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
                 if(!g_dual_host_active) s_deferred_delete_id = 0xFF;
 #ifdef IMMUROK_DUAL_HOST
                 uint16_t delete_owner = s_dual_manager;
-                if(g_dual_host_active && !dual_config_forget_finger(fingerId)) {
-                    uint8_t status = DUAL_CONFIG_FAILED;
-                    s_deferred_delete_id = 0xff;
-                    ImmurokService_SendResponse(&status, 1);
-                    ImmurokApp_RspDeferred();
-                    dual_manager_release();
-                    fp_reset_power_timer();
-                    return events ^ OTA_FLASH_ERASE_EVT;
-                }
+                bool deleted = false;
+                bool metadata_saved = true;
                 if(g_dual_host_active)
                     dual_host_invalidate_touches(&s_dual);
 #endif
@@ -5271,6 +5279,19 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
                 if(del_ret == FP_OK) {
                     del_ret = fp_delete(FP_SLOT(fingerId), 1);
                     WWDG_SetCounter(0);
+#ifdef IMMUROK_DUAL_HOST
+                    if(g_dual_host_active) {
+                        uint16_t bit = 1u << FP_SLOT(fingerId);
+                        if(del_ret == FP_OK) {
+                            g_cached_fp_bitmap &= ~bit;
+                            deleted = true;
+                        } else if(fp_get_fingerprint_bitmap(&g_cached_fp_bitmap) == FP_OK) {
+                            deleted = !(g_cached_fp_bitmap & bit);
+                        }
+                        if(deleted)
+                            metadata_saved = dual_config_forget_finger(fingerId);
+                    } else
+#endif
                     if(del_ret == FP_OK)
                         fp_get_fingerprint_bitmap(&g_cached_fp_bitmap);
                 }
@@ -5279,7 +5300,7 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
 #ifdef IMMUROK_DUAL_HOST
                 if(g_dual_host_active && s_dual_manager == delete_owner) {
                     s_deferred_delete_id = 0xff;
-                    uint8_t status = del_ret == FP_OK ? IMMUROK_RSP_OK : SEC_ERR_INTERNAL;
+                    uint8_t status = deleted && metadata_saved ? IMMUROK_RSP_OK : SEC_ERR_INTERNAL;
                     ImmurokService_SendResponse(&status, 1);
                     ImmurokApp_RspDeferred();
                 }
@@ -5974,6 +5995,9 @@ static bool dual_sensor_command(uint16_t conn, const uint8_t *data, uint8_t len)
         // Never let a second connection cancel the current operation.
         return data[1] == 0 && conn == s_dual_manager && dual_authorized_session(conn) &&
                !s_dual_commit;
+    case IMMUROK_CMD_MANAGEMENT_CANCEL:
+        return data[1] == 0 && conn == s_dual_manager && dual_authorized_session(conn) &&
+               (s_pending_cmd == IMMUROK_CMD_ROUTE_WRITE || s_pending_cmd == IMMUROK_CMD_CREDENTIAL_CONFIRM);
     default:
         return false;
     }
@@ -6045,7 +6069,7 @@ static void dual_manage_commit(void)
            immurok_security_slot_clear(index) != 0)
             status = DUAL_CONFIG_FAILED;
         if(status == DUAL_CONFIG_OK)
-            status = dual_config_update(op, index, p + 4, len - 4);
+            status = dual_config_update(op, index, p + 4, len - 4, fp_user_bitmap());
         if(status == DUAL_CONFIG_OK && op == DUAL_UNLINK) {
             dual_host_invalidate_touches(&s_dual);
             g_dual_host_bitmap &= ~(1u << (index - 1));
@@ -6177,6 +6201,30 @@ static void dual_command(uint16_t conn, const uint8_t *data, uint8_t len)
             reply[0] = dual_prepare_write(conn, data + 2, data[1]);
             if(reply[0] == DUAL_CONFIG_OK)
                 return;
+            break;
+        case IMMUROK_CMD_CREDENTIAL_CONFIRM:
+            if(data[1] || !dual_authorized_session(conn))
+                break;
+            if(!fp_policy_gate_required(fp_user_bitmap())) {
+                reply[0] = SEC_ERR_NO_FP_ENROLLED;
+                break;
+            }
+            reply[0] = IMMUROK_RSP_BUSY;
+            if(s_search_active || s_wait_finger_lift || TOUCH_ReadPin() || !dual_manager_claim(conn))
+                break;
+            s_pending_cmd = IMMUROK_CMD_CREDENTIAL_CONFIRM;
+            s_pending_cmd_start = TMOS_GetSystemClock();
+            fp_gate_enter();
+            reply[0] = IMMUROK_RSP_WAIT_FP;
+            break;
+        case IMMUROK_CMD_MANAGEMENT_CANCEL:
+            // A tagged reply is a boundary: do not acknowledge while an older
+            // terminal reply for this link can still be sent afterwards.
+            if(conn == s_dual_manager && (s_dual_commit || ImmurokService_FlushPending(0)))
+                return;
+            reply[0] = IMMUROK_CMD_MANAGEMENT_CANCEL;
+            reply[1] = IMMUROK_RSP_BUSY;
+            reply_len = 2;
             break;
         case IMMUROK_CMD_ENROLL_START:
         case IMMUROK_CMD_ENROLL_CANCEL:
@@ -8232,6 +8280,17 @@ static void HidEmu_ImmurokCommandCB(uint16_t connHandle, uint8_t *pData, uint8_t
         rspLen = 2;
         break;
 
+#ifdef IMMUROK_DUAL_HOST
+    case IMMUROK_CMD_MANAGEMENT_CANCEL:
+        if(!g_dual_host_active)
+            break;
+        {
+            dual_host_session_t *session = dual_host_by_conn(&s_dual, connHandle);
+            if(session && session->reply_len == 1 && session->reply[0] == IMMUROK_RSP_WAIT_FP)
+                session->reply_len = 0;
+        }
+        // Fall through to the shared sensor cleanup.
+#endif
     case IMMUROK_CMD_GATE_CANCEL:
         PRINT_V("  GATE_CANCEL\n");
         {
@@ -8259,6 +8318,10 @@ static void HidEmu_ImmurokCommandCB(uint16_t connHandle, uint8_t *pData, uint8_t
             // not running and FP_POWER_OFF_EVT is gated on !s_enroll_active).
             s_gate_fail_count = 0;
             s_gate_preheat = 0;
+#ifdef IMMUROK_DUAL_HOST
+            if(g_dual_host_active)
+                s_dual_touch_manager = INVALID_CONNHANDLE;
+#endif
             // AUTH_REVOKE 的等抬指要跑完：掐掉的话下一个请求会拿还压着的手指过门。
             if(!(s_revoke_lift && s_search_active && s_search_state == 3)) {
                 s_search_active = 0;
@@ -8286,6 +8349,13 @@ static void HidEmu_ImmurokCommandCB(uint16_t connHandle, uint8_t *pData, uint8_t
 #endif
             fp_reset_power_timer();
             rspBuf[0] = IMMUROK_RSP_OK;
+#ifdef IMMUROK_DUAL_HOST
+            if(cmd == IMMUROK_CMD_MANAGEMENT_CANCEL) {
+                rspBuf[0] = cmd;
+                rspBuf[1] = IMMUROK_RSP_OK;
+                rspLen = 2;
+            }
+#endif
         }
         break;
 

@@ -19,7 +19,7 @@ uint8_t dual_config_target(uint8_t finger);
 uint8_t dual_config_name(uint8_t finger, uint8_t *out);
 uint8_t dual_config_validate(uint16_t rev, uint8_t op, uint8_t index,
                              const uint8_t *data, uint8_t len, uint8_t hosts, uint8_t fingers);
-uint8_t dual_config_update(uint8_t op, uint8_t index, const uint8_t *data, uint8_t len);
+uint8_t dual_config_update(uint8_t op, uint8_t index, const uint8_t *data, uint8_t len, uint8_t fingers);
 bool dual_config_forget_finger(uint8_t finger);
 uint8_t dual_config_take_pair_window(void);
 bool dual_config_suspend_routes(void);

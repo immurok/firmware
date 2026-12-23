@@ -54,6 +54,8 @@ extern "C" {
 #define IMMUROK_NTF_SCREEN_UNLOCK   0x25  // signed match, screen only
 #define IMMUROK_CMD_ROUTE_READ      0x50
 #define IMMUROK_CMD_ROUTE_WRITE     0x51
+#define IMMUROK_CMD_CREDENTIAL_CONFIRM 0x52
+#define IMMUROK_CMD_MANAGEMENT_CANCEL  0x53
 // MCU → App. No payload. App decides based on current screen state:
 //   locked   → ignore (in case it follows a 0x21 unlock notify)
 //   unlocked → trigger system lock (drop preceding 0x21 if any)
