@@ -557,6 +557,7 @@ static dual_host_t s_dual;
 static uint16_t s_dual_manager = INVALID_CONNHANDLE;
 static uint16_t s_dual_touch_manager = INVALID_CONNHANDLE;
 static bool s_dual_touch_for_management;
+static uint8_t s_dual_staged_gate;
 static bool s_dual_commit;
 static void dual_manage_commit(void);
 static void dual_drop_link(void);
@@ -2967,6 +2968,8 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
                     dual_manager_release();
                     s_dual_touch_manager = s_dual_manager;
                     s_dual_touch_for_management = s_dual_manager != INVALID_CONNHANDLE;
+                    if(s_dual_staged_gate)
+                        s_dual_touch_manager = INVALID_CONNHANDLE;
                     if(!s_dual_touch_for_management)
                         dual_host_touch(&s_dual);
                 }
@@ -4343,6 +4346,10 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
             {
                 PRINT("FP no match (ack=0x%02X)\n", ack);
                 uint8_t in_gate = (s_pending_cmd != 0 || immurok_security_has_pending_auth());
+#ifdef IMMUROK_DUAL_HOST
+                if(g_dual_host_active && s_dual_touch_manager != s_dual_manager)
+                    in_gate = 0;
+#endif
 
                 // Red LED for failure indication (0.25s)
 #if HAS_RGB_LED
@@ -5957,7 +5964,7 @@ static bool dual_authorized_session(uint16_t conn)
 
 static void dual_manager_release(void)
 {
-    if(s_dual_manager == INVALID_CONNHANDLE || s_pending_cmd || s_dual_commit ||
+    if(s_dual_manager == INVALID_CONNHANDLE || s_pending_cmd || s_dual_staged_gate || s_dual_commit ||
        s_enroll_active || s_deferred_delete_id != 0xff || ImmurokService_FlushPending(0))
         return;
     s_dual_manager = INVALID_CONNHANDLE;
@@ -5997,7 +6004,8 @@ static bool dual_sensor_command(uint16_t conn, const uint8_t *data, uint8_t len)
                !s_dual_commit;
     case IMMUROK_CMD_MANAGEMENT_CANCEL:
         return data[1] == 0 && conn == s_dual_manager && dual_authorized_session(conn) &&
-               (s_pending_cmd == IMMUROK_CMD_ROUTE_WRITE || s_pending_cmd == IMMUROK_CMD_CREDENTIAL_CONFIRM);
+               (s_dual_staged_gate || s_pending_cmd == IMMUROK_CMD_ROUTE_WRITE ||
+                s_pending_cmd == IMMUROK_CMD_CREDENTIAL_CONFIRM);
     default:
         return false;
     }
@@ -6024,9 +6032,7 @@ static uint8_t dual_prepare_write(uint16_t conn, const uint8_t *payload, uint8_t
         tmos_start_task(s_led_task_id, DUAL_COMMIT_EVT, 32);
         return DUAL_CONFIG_OK; // No immediate reply; commit reports the flash result.
     }
-    s_pending_cmd = IMMUROK_CMD_ROUTE_WRITE;
-    s_pending_cmd_start = TMOS_GetSystemClock();
-    fp_gate_enter();
+    s_dual_staged_gate = IMMUROK_CMD_ROUTE_WRITE;
     return IMMUROK_RSP_WAIT_FP;
 }
 
@@ -6098,6 +6104,7 @@ static void dual_link_removed(uint16_t conn, uint8_t change)
         if(conn == s_dual_manager) {
             s_dual_manager = INVALID_CONNHANDLE;
             s_dual_touch_manager = INVALID_CONNHANDLE;
+            s_dual_staged_gate = 0;
             s_pending_cmd = 0;
             s_pending_payload_len = 0;
             s_dual_commit = false;
@@ -6212,9 +6219,7 @@ static void dual_command(uint16_t conn, const uint8_t *data, uint8_t len)
             reply[0] = IMMUROK_RSP_BUSY;
             if(s_search_active || s_wait_finger_lift || TOUCH_ReadPin() || !dual_manager_claim(conn))
                 break;
-            s_pending_cmd = IMMUROK_CMD_CREDENTIAL_CONFIRM;
-            s_pending_cmd_start = TMOS_GetSystemClock();
-            fp_gate_enter();
+            s_dual_staged_gate = IMMUROK_CMD_CREDENTIAL_CONFIRM;
             reply[0] = IMMUROK_RSP_WAIT_FP;
             break;
         case IMMUROK_CMD_MANAGEMENT_CANCEL:
@@ -6247,8 +6252,16 @@ static void dual_command(uint16_t conn, const uint8_t *data, uint8_t len)
 static dual_tx_result_t dual_send(uint16_t conn, const uint8_t *data, uint8_t len)
 {
     bStatus_t status = ImmurokService_SendTo(conn, data, len);
-    if(status == SUCCESS)
+    if(status == SUCCESS) {
+        // Publish WAIT_FP before arming the sensor or emitting a terminal reply.
+        if(conn == s_dual_manager && s_dual_staged_gate && len == 1 && data[0] == IMMUROK_RSP_WAIT_FP) {
+            s_pending_cmd = s_dual_staged_gate;
+            s_dual_staged_gate = 0;
+            s_pending_cmd_start = TMOS_GetSystemClock();
+            fp_gate_enter();
+        }
         return DUAL_TX_SENT;
+    }
     if(status == blePending || status == bleNoResources ||
        status == bleMemAllocError || status == MSG_BUFFER_NOT_AVAIL)
         return DUAL_TX_RETRY;
@@ -6258,7 +6271,15 @@ static dual_tx_result_t dual_send(uint16_t conn, const uint8_t *data, uint8_t le
 static bool dual_flush(void)
 {
     if(s_dual_quiesced || s_low_batt_pending) return false;
-    return dual_host_flush(&s_dual, TMOS_GetSystemClock(), 2500u * 1600u / 1000u, dual_send);
+    bool pending = dual_host_flush(&s_dual, TMOS_GetSystemClock(), 2500u * 1600u / 1000u, dual_send);
+    if(s_dual_staged_gate) {
+        dual_host_session_t *owner = dual_host_by_conn(&s_dual, s_dual_manager);
+        if(!owner || !owner->reply_len) {
+            s_dual_staged_gate = 0;
+            s_pending_payload_len = 0;
+        }
+    }
+    return pending;
 }
 
 static void dual_match(uint16_t finger)
@@ -6361,6 +6382,8 @@ static bool dual_setup_command_allowed(uint8_t cmd)
     case IMMUROK_CMD_DELETE_FP:
     case IMMUROK_CMD_GATE_CANCEL:
         return true;
+    case IMMUROK_CMD_MANAGEMENT_CANCEL:
+        return g_dual_host_active;
     default:
         return false;
     }
@@ -7111,6 +7134,9 @@ static void HidEmu_ImmurokCommandCB(uint16_t connHandle, uint8_t *pData, uint8_t
         case IMMUROK_CMD_PAIR_CONFIRM:
         case IMMUROK_CMD_FACTORY_RESET:   // recovery escape hatch
         case IMMUROK_CMD_GATE_CANCEL:
+#ifdef IMMUROK_DUAL_HOST
+        case IMMUROK_CMD_MANAGEMENT_CANCEL:
+#endif
         case IMMUROK_CMD_CHALLENGE:       // device authenticity check, no secrets
         case IMMUROK_CMD_KEY_GETPUB:      // public keys are not secret
         case IMMUROK_CMD_KEY_RESULT:      // empty buffer (KEY_SIGN/GENERATE were rejected)
@@ -8284,11 +8310,6 @@ static void HidEmu_ImmurokCommandCB(uint16_t connHandle, uint8_t *pData, uint8_t
     case IMMUROK_CMD_MANAGEMENT_CANCEL:
         if(!g_dual_host_active)
             break;
-        {
-            dual_host_session_t *session = dual_host_by_conn(&s_dual, connHandle);
-            if(session && session->reply_len == 1 && session->reply[0] == IMMUROK_RSP_WAIT_FP)
-                session->reply_len = 0;
-        }
         // Fall through to the shared sensor cleanup.
 #endif
     case IMMUROK_CMD_GATE_CANCEL:
@@ -8306,6 +8327,15 @@ static void HidEmu_ImmurokCommandCB(uint16_t connHandle, uint8_t *pData, uint8_t
             uint8_t had_gate = (s_pending_cmd != 0
                                 || immurok_security_has_pending_auth()
                                 || s_gate_preheat);
+#ifdef IMMUROK_DUAL_HOST
+            if(g_dual_host_active && s_dual_staged_gate) {
+                dual_host_session_t *session = dual_host_by_conn(&s_dual, connHandle);
+                if(session && session->reply_len == 1 && session->reply[0] == IMMUROK_RSP_WAIT_FP)
+                    session->reply_len = 0;
+                s_dual_staged_gate = 0;
+                s_pending_payload_len = 0;
+            }
+#endif
             if(s_pending_cmd != 0) {
                 PRINT("  Clearing pending cmd 0x%02X\n", s_pending_cmd);
                 s_pending_cmd = 0;

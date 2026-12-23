@@ -62,7 +62,9 @@ int main(void)
     assert(dual_config_target(0) == 0 && dual_config_name(0, actual) == 0);
     rev = dual_config_revision();
     assert(dual_config_forget_finger(0) && dual_config_target(0) == 0);
-    assert(dual_config_revision() == rev);
+    dual_config_load();
+    assert(dual_config_revision() == rev + 1);
+    assert(dual_config_validate(rev, DUAL_SET_ROUTE, 0, &one, 1, 3, 1) == DUAL_CONFIG_STALE);
     dual_config_reset();
     dual_config_load();
     assert(dual_config_revision() == 0);

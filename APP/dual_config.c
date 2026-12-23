@@ -228,8 +228,7 @@ bool dual_config_forget_finger(uint8_t finger)
 {
     if (finger >= DUAL_FINGER_COUNT)
         return false;
-    if (!record.routes[finger] && !record.names[finger][0])
-        return true;
+    // A slot's identity changed even if its name and destination were empty.
     clear_finger(finger);
     return store();
 }
