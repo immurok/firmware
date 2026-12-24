@@ -558,6 +558,8 @@ static uint16_t s_dual_manager = INVALID_CONNHANDLE;
 static uint16_t s_dual_touch_manager = INVALID_CONNHANDLE;
 static bool s_dual_touch_for_management;
 static uint8_t s_dual_staged_gate;
+static bool s_dual_delete_cancel;
+static void dual_delete_result(uint16_t conn, uint8_t status);
 static bool s_dual_commit;
 static void dual_manage_commit(void);
 static void dual_drop_link(void);
@@ -5308,8 +5310,7 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
                 if(g_dual_host_active && s_dual_manager == delete_owner) {
                     s_deferred_delete_id = 0xff;
                     uint8_t status = deleted && metadata_saved ? IMMUROK_RSP_OK : SEC_ERR_INTERNAL;
-                    ImmurokService_SendResponse(&status, 1);
-                    ImmurokApp_RspDeferred();
+                    dual_delete_result(delete_owner, status);
                 }
 #endif
                 fp_reset_power_timer();
@@ -6035,6 +6036,24 @@ static uint8_t dual_prepare_write(uint16_t conn, const uint8_t *payload, uint8_t
 
 static uint8_t s_dual_drop_slot;
 
+static uint8_t dual_delete_cancel_status(uint8_t status)
+{
+    return status == IMMUROK_RSP_OK ? IMMUROK_CANCEL_DELETE_COMMITTED : IMMUROK_CANCEL_DELETE_FAILED;
+}
+
+static void dual_delete_result(uint16_t conn, uint8_t status)
+{
+    dual_host_session_t *session = dual_host_by_conn(&s_dual, conn);
+    if(session) {
+        session->reply[0] = s_dual_delete_cancel ? IMMUROK_CMD_MANAGEMENT_CANCEL : IMMUROK_CMD_ROUTE_WRITE;
+        session->reply[1] = s_dual_delete_cancel ? dual_delete_cancel_status(status) : status;
+        session->reply_len = 2;
+        session->reply_tick = TMOS_GetSystemClock();
+        ImmurokApp_RspDeferred();
+    }
+    s_dual_delete_cancel = false;
+}
+
 static void dual_drop_link(void)
 {
     if(!s_dual_drop_slot)
@@ -6093,6 +6112,10 @@ static void dual_manage_commit(void)
             dual_host_invalidate_touches(&s_dual);
     }
     s_pending_payload_len = 0;
+    if(op == DUAL_DELETE_FINGER) {
+        dual_delete_result(conn, status);
+        return;
+    }
     ImmurokService_SendResponse(&status, 1);
     ImmurokApp_RspDeferred();
     if(status == DUAL_CONFIG_OK && op == DUAL_ADD)
@@ -6110,6 +6133,7 @@ static void dual_link_removed(uint16_t conn, uint8_t change)
             s_dual_manager = INVALID_CONNHANDLE;
             s_dual_touch_manager = INVALID_CONNHANDLE;
             s_dual_staged_gate = 0;
+            s_dual_delete_cancel = false;
             s_pending_cmd = 0;
             s_pending_payload_len = 0;
             s_dual_commit = false;
@@ -6129,8 +6153,16 @@ static void dual_link_removed(uint16_t conn, uint8_t change)
 static void dual_command(uint16_t conn, const uint8_t *data, uint8_t len)
 {
     dual_host_session_t *session = dual_host_by_conn(&s_dual, conn);
-    if(s_dual_quiesced || s_low_batt_pending || !session || !dual_encrypted(conn) || session->reply_len)
+    if(s_dual_quiesced || s_low_batt_pending || !session || !dual_encrypted(conn))
         return;
+    if(session->reply_len) {
+        if(len == 2 && data[0] == IMMUROK_CMD_MANAGEMENT_CANCEL && data[1] == 0 &&
+           session->reply_len == 2 && session->reply[0] == IMMUROK_CMD_ROUTE_WRITE) {
+            session->reply[0] = IMMUROK_CMD_MANAGEMENT_CANCEL;
+            session->reply[1] = dual_delete_cancel_status(session->reply[1]);
+        }
+        return;
+    }
     uint8_t *reply = session->reply;
     uint8_t reply_len = 1;
     uint8_t slot = session - s_dual.host + 1;
@@ -6238,10 +6270,16 @@ static void dual_command(uint16_t conn, const uint8_t *data, uint8_t len)
             reply[0] = IMMUROK_RSP_WAIT_FP;
             break;
         case IMMUROK_CMD_MANAGEMENT_CANCEL:
+            if(conn == s_dual_manager &&
+               (s_deferred_delete_id != 0xff ||
+                (s_dual_commit && s_pending_payload_len >= 4 && s_pending_payload[2] == DUAL_DELETE_FINGER))) {
+                s_dual_delete_cancel = true;
+                return;
+            }
             // A tagged reply is a boundary: do not acknowledge while an older
             // terminal reply for this link can still be sent afterwards.
             if(conn == s_dual_manager &&
-               (s_dual_commit || s_deferred_delete_id != 0xff || ImmurokService_FlushPending(0)))
+               (s_dual_commit || ImmurokService_FlushPending(0)))
                 return;
             reply[0] = IMMUROK_CMD_MANAGEMENT_CANCEL;
             reply[1] = IMMUROK_RSP_BUSY;
