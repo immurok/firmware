@@ -46,9 +46,20 @@ static uint8_t OTAProfileCharUserDesp[] = "OTA Channel";
 
 /* Read and write buffers */
 static uint8_t OTAProfileReadLen = 0;
+#ifdef IMMUROK_DUAL_HOST_OTA
+// INFO returns 20 bytes and status returns two. The write callback consumes
+// the ATT buffer synchronously, with one mutable packet in the application.
+static uint8_t OTAProfileReadBuf[20];
+
+void OTAProfile_ClearPending(void)
+{
+    OTAProfileReadLen = 0;
+}
+#else
 static uint8_t OTAProfileReadBuf[IAP_LEN];
 static uint8_t OTAProfileWriteLen = 0;
 static uint8_t OTAProfileWriteBuf[IAP_LEN];
+#endif
 
 /*********************************************************************
  * Profile Attributes Table
@@ -155,6 +166,15 @@ static bStatus_t OTAProfile_ReadAttrCB(uint16_t connHandle, gattAttribute_t *pAt
                                        uint16_t maxLen, uint8_t method)
 {
     bStatus_t status = SUCCESS;
+#ifdef IMMUROK_DUAL_HOST_OTA
+    *pLen = 0;
+    if(!ImmurokApp_OtaLinkAllowed(connHandle))
+        return ATT_ERR_INSUFFICIENT_AUTHOR;
+    if(offset)
+        return ATT_ERR_ATTR_NOT_LONG;
+    if(OTAProfileReadLen > maxLen)
+        return ATT_ERR_INVALID_VALUE_SIZE;
+#endif
 
     if(pAttr->type.len == ATT_UUID_SIZE &&
        tmos_memcmp(pAttr->type.uuid, OTAProfileCharUUID, ATT_UUID_SIZE))
@@ -189,6 +209,21 @@ static bStatus_t OTAProfile_WriteAttrCB(uint16_t connHandle, gattAttribute_t *pA
                                         uint8_t *pValue, uint16_t len, uint16_t offset,
                                         uint8_t method)
 {
+#ifdef IMMUROK_DUAL_HOST_OTA
+    if(!ImmurokApp_OtaLinkAllowed(connHandle))
+        return ATT_ERR_INSUFFICIENT_AUTHOR;
+    if(pAttr->type.len != ATT_UUID_SIZE ||
+       !tmos_memcmp(pAttr->type.uuid, OTAProfileCharUUID, ATT_UUID_SIZE))
+        return ATT_ERR_ATTR_NOT_FOUND;
+    if(offset)
+        return ATT_ERR_ATTR_NOT_LONG;
+    if(len < 2 || len > IAP_LEN)
+        return ATT_ERR_INVALID_VALUE_SIZE;
+    OTAProfileReadLen = 0;
+    if(OTAProfile_AppCBs && OTAProfile_AppCBs->pfnOTAProfileWrite)
+        OTAProfile_AppCBs->pfnOTAProfileWrite(OTAPROFILE_CHAR, pValue, len);
+    return SUCCESS;
+#else
     bStatus_t status = SUCCESS;
 
     if(pAttr->type.len == ATT_UUID_SIZE &&
@@ -217,6 +252,7 @@ static bStatus_t OTAProfile_WriteAttrCB(uint16_t connHandle, gattAttribute_t *pA
     }
 
     return status;
+#endif
 }
 
 /*********************************************************************
@@ -225,7 +261,7 @@ static bStatus_t OTAProfile_WriteAttrCB(uint16_t connHandle, gattAttribute_t *pA
  */
 bStatus_t OTAProfile_SendData(uint8_t paramID, uint8_t *pData, uint8_t len)
 {
-    if(len > IAP_LEN)
+    if(len > sizeof(OTAProfileReadBuf))
     {
         return FAILURE;
     }

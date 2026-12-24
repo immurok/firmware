@@ -96,6 +96,10 @@ int  immurok_security_pair_save(void);
 
 immurok_ecdh_state_t immurok_security_get_ecdh_state(void);
 void immurok_security_pair_abort(void);
+#ifdef IMMUROK_DUAL_HOST
+int immurok_security_sign_for_slot(uint8_t slot, uint8_t opcode, uint16_t page_id, uint8_t *out);
+int immurok_security_challenge_for_slot(uint8_t slot, const uint8_t *nonce, uint8_t *out);
+#endif
 
 // ============================================================================
 // Public API — Auth State

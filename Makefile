@@ -105,6 +105,22 @@ endif
 HW_VER ?= 6
 
 BLE_MEMHEAP = 5632
+ifeq ($(DUAL_HOST_OTA),1)
+ifneq ($(DUAL_HOST),1)
+$(error DUAL_HOST_OTA=1 requires DUAL_HOST=1)
+endif
+endif
+ifeq ($(DUAL_HOST),1)
+C_SOURCES += $(APP_DIR)/dual_host.c $(APP_DIR)/dual_config.c
+DUAL_HOST_DEFINE = -DIMMUROK_DUAL_HOST
+ifeq ($(DUAL_HOST_OTA),1)
+DUAL_HOST_DEFINE += -DIMMUROK_DUAL_HOST_OTA
+endif
+# Limit queued ATT buffers to offset the second connection and session state.
+BLE_BUFF_MAX_LEN = 128
+else
+BLE_BUFF_MAX_LEN = 251
+endif
 
 # Firmware version from version.h
 FW_VER_MAJOR := $(shell grep 'FW_VERSION_MAJOR ' APP/include/version.h | awk '{print $$3}')
@@ -136,7 +152,8 @@ C_DEFS_COMMON = \
 	-DBLE_SNV_NUM=2 \
 	-DDCDC_ENABLE=TRUE \
 	-DBLE_MEMHEAP_SIZE=$(BLE_MEMHEAP) \
-	-DBLE_BUFF_MAX_LEN=251 \
+	-DBLE_BUFF_MAX_LEN=$(BLE_BUFF_MAX_LEN) \
+	$(DUAL_HOST_DEFINE) \
 	-DBLE_TX_NUM_EVENT=4 \
 	-DCLK_OSC32K=0 \
 	-DWAKE_UP_RTC_MAX_TIME=164 \
@@ -216,7 +233,9 @@ else ifdef OTA
 else
     LDSCRIPT = Ld/Link.ld
 endif
-LIBS = -L$(BLE_PATH)/LIB -L$(SRC_PATH)/StdPeriphDriver -lCH59xBLE -lISP592 -lm
+# The official SDK mirror names the archive LIBCH59xBLE.a on Linux.
+BLE_LIB = $(if $(wildcard $(BLE_PATH)/LIB/LIBCH59xBLE.a),-l:LIBCH59xBLE.a,-lCH59xBLE)
+LIBS = -L$(BLE_PATH)/LIB -L$(SRC_PATH)/StdPeriphDriver $(BLE_LIB) -lISP592 -lm
 LDFLAGS = $(MCU_FLAGS)
 LDFLAGS += -T$(LDSCRIPT)
 LDFLAGS += -nostartfiles -Xlinker --gc-sections
@@ -239,7 +258,7 @@ $(BUILD_DIR)/immurok_ecc_fast.o: CFLAGS += -fno-tree-loop-distribute-patterns
 
 # Track build flags — auto-clean when flags change
 BUILD_FLAGS_FILE = $(BUILD_DIR)/.build_flags
-CURRENT_FLAGS = $(BUILD_MODE) HW_VER=$(HW_VER) FW=$(FW_VERSION) TEST_DEFS=$(TEST_DEFS)
+CURRENT_FLAGS = $(BUILD_MODE) HW_VER=$(HW_VER) FW=$(FW_VERSION) DUAL_HOST=$(DUAL_HOST) DUAL_HOST_OTA=$(DUAL_HOST_OTA) TEST_DEFS=$(TEST_DEFS)
 $(shell mkdir -p $(BUILD_DIR))
 $(shell if [ ! -f $(BUILD_FLAGS_FILE) ] || [ "$$(cat $(BUILD_FLAGS_FILE))" != "$(CURRENT_FLAGS)" ]; then \
 	rm -f $(BUILD_DIR)/*.o; \

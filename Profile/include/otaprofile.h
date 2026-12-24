@@ -7,6 +7,8 @@
 #ifndef __OTAPROFILE_H
 #define __OTAPROFILE_H
 
+#include <stdbool.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -46,6 +48,11 @@ bStatus_t OTAProfile_RegisterAppCBs(OTAProfileCBs_t *appCallbacks);
  * @param   len - Data length
  * @return  Status
  */
+#ifdef IMMUROK_DUAL_HOST_OTA
+void OTAProfile_ClearPending(void);
+bool ImmurokApp_OtaLinkAllowed(uint16_t conn);
+#endif
+
 bStatus_t OTAProfile_SendData(uint8_t paramID, uint8_t *pData, uint8_t len);
 
 #ifdef __cplusplus

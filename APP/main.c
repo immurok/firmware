@@ -19,6 +19,21 @@
 #include "version.h"
 #include "fingerprint.h"
 #include "immurok_ble_init.h"
+#include "dual_host.h"
+#ifndef ROM_CFG_VERSION
+#define ROM_CFG_VERSION ROM_CFG_VERISON
+#endif
+#ifdef IMMUROK_DUAL_HOST
+#include "slot_meta.h"
+#include "dual_config.h"
+#include "immurok_security.h"
+uint8_t g_dual_host_pair_slot;
+uint8_t g_dual_host_bitmap;
+bool g_dual_host_active;
+#ifdef IMMUROK_DUAL_HOST_OTA
+bool g_dual_host_recovery;
+#endif
+#endif
 #include "immurok_slots.h"
 #include "hardware_pins.h"
 #include "factory_test.h"
@@ -286,6 +301,21 @@ int main(void)
     LED_BLUE_Off();
 #endif
 
+#ifdef IMMUROK_DUAL_HOST_OTA
+    // The external user button is distinct from the internal ISP BOOT pad.
+    // Sample it before starting BLE. Keep it held through the boot flash.
+    BTN_SetMode(GPIO_ModeIN_PU);
+    g_dual_host_recovery = BTN_ReadPin() == 0;
+#if HAS_RGB_LED
+    if(g_dual_host_recovery) {
+        DelayMs(150);
+        LED_BLUE_On();
+        DelayMs(200);
+        LED_BLUE_Off();
+    }
+#endif
+#endif
+
     // Initialize fingerprint module
     extern uint16_t g_cached_fp_bitmap;
     int fp_ret = fp_init();
@@ -319,7 +349,7 @@ int main(void)
     // chip id 低 8 位：9 = CH592A，SDK 的 SNV 写回调对它走整块 4KB 读改写，
     // 与按槽分区的 SNV（immurok_snv.h）冲突；真机上必须看到不是 9。
     PRINT("%s [fw:" FW_VERSION_STRING ".%04X build:%s %s chip:%02X]\n", VER_LIB, FW_BUILD_NUMBER,
-          __DATE__, __TIME__, (unsigned)((*(volatile uint32_t *)ROM_CFG_VERISON) & 0xFF));
+          __DATE__, __TIME__, (unsigned)((*(volatile uint32_t *)ROM_CFG_VERSION) & 0xFF));
     // 双主机：每个槽用不同的 BLE 地址，两台主机各自维护独立 bond。
     // 空白标记页 = 槽 1 = 出厂 MAC，与出货固件行为一致。
     // bond 存储（SNV）也按槽分区，见 immurok_snv.h。老设备两槽的 bond 都在
@@ -327,14 +357,65 @@ int main(void)
     // work_buf 的 1024 偏移当缓冲：immurok_slots_slot2_occupied() 自己用
     // 头 64B，两者不能重叠。
     {
-        uint8_t slot = immurok_slots_active();
         uint8_t slot_mac[6];
+#ifdef IMMUROK_DUAL_HOST
+        // Setup still uses one link and the switch finger. Both slots share
+        // one device address and bond store so each host can reconnect after
+        // the reboot that enables concurrent mode.
+        uint8_t peer[6], type;
+        uint8_t flags = slot_meta_flags();
+        dual_config_load();
+        if(!(flags & SLOT_META_DUAL_PROVISIONED) && dual_config_revision())
+            dual_config_reset();
+        immurok_security_init();
+        uint8_t revoked = dual_config_revoked();
+        for(uint8_t slot = IMMUROK_SLOT_1; slot <= IMMUROK_SLOT_2; ++slot) {
+            if((revoked & (1u << (slot - 1))) && immurok_security_slot_occupied(slot)) {
+                int result = immurok_security_slot_clear(slot);
+#ifdef IMMUROK_DUAL_HOST_OTA
+                if(result) g_dual_host_recovery = false;
+#endif
+                (void)result;
+            }
+        }
+        bool slot1 = !(revoked & 1) && immurok_security_slot_occupied(IMMUROK_SLOT_1) &&
+                     slot_meta_get_peer(IMMUROK_SLOT_1, &type, peer) == 0;
+        if(slot1 && !(flags & SLOT_META_FLAG_DUAL_SLOT_1)) {
+            // Stock wrote the peer only after link encryption. Preserve the
+            // existing key and bond and tag this configuration as adopted.
+            slot1 = slot_meta_set_dual_peer(IMMUROK_SLOT_1, type, peer) == 0;
+        }
+        bool slot2 = !(revoked & 2) && (flags & SLOT_META_FLAG_DUAL_SLOT_2) &&
+                     immurok_security_slot_occupied(IMMUROK_SLOT_2) &&
+                     slot_meta_get_peer(IMMUROK_SLOT_2, NULL, peer) == 0;
+        g_dual_host_bitmap = (slot1 ? 1 : 0) | (slot2 ? 2 : 0);
+        g_dual_host_pair_slot = dual_config_take_pair_window();
+#ifdef IMMUROK_DUAL_HOST_OTA
+        if(g_dual_host_recovery) g_dual_host_pair_slot = 0;
+#endif
+        uint8_t active = g_dual_host_pair_slot ? g_dual_host_pair_slot :
+                         (slot1 || !slot2 ? IMMUROK_SLOT_1 : IMMUROK_SLOT_2);
+        if(immurok_slots_active() != active) immurok_slots_set_active(active);
+        bool marker_ok = immurok_slots_active() == active;
+        if(!marker_ok) g_dual_host_pair_slot = 0;
+        immurok_security_load_active_slot();
+        g_dual_host_active = !g_dual_host_pair_slot && (slot1 || slot2);
+#ifdef IMMUROK_DUAL_HOST_OTA
+        // Stock rollback uses the compatible first-slot MAC and bond area.
+        if(!slot1 || !marker_ok) g_dual_host_recovery = false;
+        if(g_dual_host_recovery) g_dual_host_active = false;
+#endif
+        immurok_ble_slot_mac(IMMUROK_SLOT_1, slot_mac);
+        immurok_BLEInit(IMMUROK_SLOT_1, slot_mac);
+#else
+        uint8_t slot = immurok_slots_active();
         int mig = immurok_snv_migrate(immurok_slots_slot2_occupied(),
                                       immurok_keystore_work_buf + 1024,
                                       sizeof(immurok_keystore_work_buf) - 1024);
         if(mig) PRINT("SNV migrate: %d\n", mig);
         immurok_ble_slot_mac(slot, slot_mac);
         immurok_BLEInit(slot, slot_mac);
+#endif
     }
     HAL_Init();
     // 32k 晶振的内置负载 / 驱动按 BOM 显式设置（LSE_LOAD_CAP 注释里有来龙去脉）。

@@ -9,6 +9,7 @@
 
 #include "CONFIG.h"
 #include "immurokservice.h"
+#include "dual_host.h"
 
 // immurok Service UUID: 45529919-7668-48f9-b9fe-e4eabe6595d9
 static const uint8_t immurokServUUID[ATT_UUID_SIZE] = {
@@ -101,6 +102,7 @@ static immurokServiceCBs_t *immurokServiceCBs = NULL;
 
 // Connection handle for notifications
 static uint16_t immurokConnHandle = INVALID_CONNHANDLE;
+static void ImmurokService_ClearPending(void);
 
 /*********************************************************************
  * @fn      immurok_ReadAttrCB
@@ -116,7 +118,7 @@ static bStatus_t immurok_ReadAttrCB(uint16_t connHandle, gattAttribute_t *pAttr,
         // 128-bit UUID - Response characteristic
         if(tmos_memcmp(pAttr->type.uuid, immurokRspUUID, ATT_UUID_SIZE)) {
             *pLen = 1;
-            pValue[0] = immurokRspValue[0];
+            pValue[0] = g_dual_host_active ? 0 : immurokRspValue[0];
         } else {
             *pLen = 0;
             status = ATT_ERR_ATTR_NOT_FOUND;
@@ -147,7 +149,7 @@ static bStatus_t immurok_WriteAttrCB(uint16_t connHandle, gattAttribute_t *pAttr
                 status = ATT_ERR_INVALID_VALUE_SIZE;
             } else {
                 // Copy command data
-                tmos_memcpy(immurokCmdValue, pValue, len);
+                if(!g_dual_host_active) tmos_memcpy(immurokCmdValue, pValue, len);
 
                 // Notify application
                 if(immurokServiceCBs && immurokServiceCBs->pfnCommandCB) {
@@ -163,7 +165,7 @@ static bStatus_t immurok_WriteAttrCB(uint16_t connHandle, gattAttribute_t *pAttr
             // CCC write
             status = GATTServApp_ProcessCCCWriteReq(connHandle, pAttr, pValue, len,
                                                      offset, GATT_CLIENT_CFG_NOTIFY);
-            if(status == SUCCESS && immurokServiceCBs && immurokServiceCBs->pfnCccChangeCB) {
+            if(!g_dual_host_active && status == SUCCESS && immurokServiceCBs && immurokServiceCBs->pfnCccChangeCB) {
                 uint16_t cccValue = BUILD_UINT16(pValue[0], (len > 1) ? pValue[1] : 0);
                 immurokServiceCBs->pfnCccChangeCB((cccValue & GATT_CLIENT_CFG_NOTIFY) ? 1 : 0);
             }
@@ -222,6 +224,9 @@ bStatus_t ImmurokService_RegisterAppCBs(immurokServiceCBs_t *appCBs)
  */
 void ImmurokService_SetConnHandle(uint16_t connHandle)
 {
+    if(g_dual_host_active && immurokConnHandle != connHandle)
+        // Drop a deferred sensor reply before changing its owner.
+        ImmurokService_ClearPending();
     immurokConnHandle = connHandle;
 }
 
@@ -259,9 +264,17 @@ void ImmurokService_SetConnHandle(uint16_t connHandle)
 static uint8_t s_rsp_pending_len = 0;   // 非 0：immurokRspValue 里那条还没发出去
 static uint8_t s_rsp_retry_left = 0;
 
+static void ImmurokService_ClearPending(void)
+{
+    s_rsp_pending_len = 0;
+}
+
 static uint8_t rsp_link_ready(void)
 {
     if(immurokConnHandle == INVALID_CONNHANDLE)
+        return 0;
+    if(g_dual_host_active &&
+       (!linkDB_Up(immurokConnHandle) || !linkDB_State(immurokConnHandle, LINK_ENCRYPTED)))
         return 0;
     return (GATTServApp_ReadCharCfg(immurokConnHandle, immurokRspCCC) & GATT_CLIENT_CFG_NOTIFY) != 0;
 }
@@ -272,18 +285,18 @@ static uint8_t rsp_retryable(bStatus_t status)
            status == bleMemAllocError || status == MSG_BUFFER_NOT_AVAIL;
 }
 
-static bStatus_t rsp_send_raw(const uint8_t *pData, uint8_t len)
+static bStatus_t rsp_send_raw(uint16_t conn, const uint8_t *pData, uint8_t len)
 {
     attHandleValueNoti_t noti;
     bStatus_t status;
 
     noti.handle = immurokAttrTbl[IMMUROK_RSP_VALUE_IDX].handle;
     noti.len = len;
-    noti.pValue = GATT_bm_alloc(immurokConnHandle, ATT_HANDLE_VALUE_NOTI, len, NULL, 0);
+    noti.pValue = GATT_bm_alloc(conn, ATT_HANDLE_VALUE_NOTI, len, NULL, 0);
     if(!noti.pValue)
         return bleMemAllocError;
     tmos_memcpy(noti.pValue, pData, len);
-    status = GATT_Notification(immurokConnHandle, &noti, FALSE);
+    status = GATT_Notification(conn, &noti, FALSE);
     if(status != SUCCESS) {
         PRINT("GATT_Notification FAILED: 0x%02X\n", status);
         GATT_bm_free((gattMsg_t *)&noti, ATT_HANDLE_VALUE_NOTI);
@@ -306,7 +319,7 @@ uint8_t ImmurokService_FlushPending(uint8_t tick)
         s_rsp_pending_len = 0;              // 断连或取消订阅：没人收了
         return 0;
     }
-    status = rsp_send_raw(immurokRspValue, s_rsp_pending_len);
+    status = rsp_send_raw(immurokConnHandle, immurokRspValue, s_rsp_pending_len);
     if(status == SUCCESS) {
         s_rsp_pending_len = 0;
         RSP_COUNT(rsp_retry_ok);
@@ -322,8 +335,22 @@ uint8_t ImmurokService_FlushPending(uint8_t tick)
     return 1;
 }
 
+#ifdef IMMUROK_DUAL_HOST
+bStatus_t ImmurokService_SendTo(uint16_t conn, const uint8_t *data, uint8_t len)
+{
+    if(!linkDB_Up(conn) || !linkDB_State(conn, LINK_ENCRYPTED) ||
+       !(GATTServApp_ReadCharCfg(conn, immurokRspCCC) & GATT_CLIENT_CFG_NOTIFY))
+        return bleNotReady;
+    return rsp_send_raw(conn, data, len);
+}
+#endif
+
 bStatus_t ImmurokService_SendResponse(uint8_t *pData, uint8_t len)
 {
+    if(g_dual_host_active &&
+       (immurokConnHandle == INVALID_CONNHANDLE ||
+        !linkDB_Up(immurokConnHandle) || !linkDB_State(immurokConnHandle, LINK_ENCRYPTED)))
+        return bleNotReady;
     bStatus_t status;
 
     if(immurokConnHandle == INVALID_CONNHANDLE) {
@@ -358,7 +385,7 @@ bStatus_t ImmurokService_SendResponse(uint8_t *pData, uint8_t len)
     }
 
     tmos_memcpy(immurokRspValue, pData, len);
-    status = rsp_send_raw(immurokRspValue, len);
+    status = rsp_send_raw(immurokConnHandle, immurokRspValue, len);
     if(status == SUCCESS)
         return SUCCESS;
 

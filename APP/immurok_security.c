@@ -9,6 +9,9 @@
 #include "immurok_keystore.h"
 #include "immurok_slots.h"
 #include "slot_meta.h"
+#ifdef IMMUROK_DUAL_HOST
+#include "dual_config.h"
+#endif
 #include "CH59x_common.h"
 #include "CONFIG.h"
 #include "../LIB/sha256.h"
@@ -187,13 +190,19 @@ bool immurok_security_slot_occupied(uint8_t slot)
  * ECC 跑在 FP_GATE_EXEC_EVT 这个独立 TMOS 事件里，本函数的调用者
  * （sign_fp_match / challenge_response）在指纹匹配路径，两者不同事件、
  * 栈已完全展开，不构成「紧接着」。 */
-static const uint8_t *active_key(void)
+static const uint8_t *slot_key(uint8_t slot)
 {
-    if (!s_active_valid) return 0;
-    if (s_active_slot == IMMUROK_SLOT_2) {
+    if (slot == IMMUROK_SLOT_2) {
         return immurok_slots_slot2_key_ptr();
     }
-    return s_data.shared_key;
+    if (slot == IMMUROK_SLOT_1 && s_data.paired == 0x01)
+        return s_data.shared_key;
+    return NULL;
+}
+
+static const uint8_t *active_key(void)
+{
+    return s_active_valid ? slot_key(s_active_slot) : NULL;
 }
 
 int immurok_security_load_active_slot(void)
@@ -472,19 +481,19 @@ void immurok_security_auth_cancel(void)
 // HMAC Signed Notification
 // ============================================================================
 
-int immurok_security_sign_fp_match(uint16_t page_id, uint8_t *out_buf)
+static int sign_fp_match(const uint8_t *k, uint8_t opcode, uint16_t page_id,
+                         uint8_t *out_buf)
 {
-    const uint8_t *k = active_key();
     if (k == 0) {
         return -1;
     }
 
-    // Build: [0x21][page_id:2B LE]
-    out_buf[0] = 0x21;
+    // Build: [opcode][page_id:2B LE]
+    out_buf[0] = opcode;
     out_buf[1] = page_id & 0xFF;
     out_buf[2] = (page_id >> 8) & 0xFF;
 
-    // HMAC-SHA256(shared_key, 0x21 || page_id), truncate to 8 bytes
+    // Authenticate the opcode together with the finger index.
     uint8_t hmac_full[32];
     hmac_sha256(k, 32, out_buf, 3, hmac_full);
     memcpy(&out_buf[3], hmac_full, 8);
@@ -496,9 +505,8 @@ int immurok_security_sign_fp_match(uint16_t page_id, uint8_t *out_buf)
 // Challenge-Response Verification
 // ============================================================================
 
-int immurok_security_challenge_response(const uint8_t *nonce, uint8_t *out_hmac8)
+static int challenge_response(const uint8_t *k, const uint8_t *nonce, uint8_t *out_hmac8)
 {
-    const uint8_t *k = active_key();
     if (k == 0) {
         return -1;
     }
@@ -510,6 +518,28 @@ int immurok_security_challenge_response(const uint8_t *nonce, uint8_t *out_hmac8
 
     return 0;
 }
+
+int immurok_security_sign_fp_match(uint16_t page_id, uint8_t *out)
+{
+    return sign_fp_match(active_key(), 0x21, page_id, out);
+}
+
+int immurok_security_challenge_response(const uint8_t *nonce, uint8_t *out)
+{
+    return challenge_response(active_key(), nonce, out);
+}
+
+#ifdef IMMUROK_DUAL_HOST
+int immurok_security_sign_for_slot(uint8_t slot, uint8_t opcode, uint16_t page_id, uint8_t *out)
+{
+    return sign_fp_match(slot_key(slot), opcode, page_id, out);
+}
+
+int immurok_security_challenge_for_slot(uint8_t slot, const uint8_t *nonce, uint8_t *out)
+{
+    return challenge_response(slot_key(slot), nonce, out);
+}
+#endif
 
 // ============================================================================
 // Factory Reset
@@ -532,6 +562,9 @@ int immurok_security_factory_reset(void)
      * 后槽 2 仍持有旧密钥、标记页仍指向槽 2，设备会以槽 2 的 BLE 地址
      * 广播却没有任何主机认识它。 */
     immurok_slots_slot2_clear();
+#ifdef IMMUROK_DUAL_HOST
+    dual_config_reset();
+#endif
     slot_meta_reset();   /* 0x6300：两槽 gen 回 0、peer 清空 → 地址回出厂 MAC */
     immurok_slots_set_active(IMMUROK_SLOT_1);
     s_active_valid = false;
