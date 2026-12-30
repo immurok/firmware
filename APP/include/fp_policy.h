@@ -67,23 +67,20 @@ static inline bool fp_policy_enroll_duplicate(uint8_t enroll_slot, uint16_t hit_
     return (enroll_slot == FP_SWITCH_SLOT) != (hit_slot == FP_SWITCH_SLOT);
 }
 
-/* 固件侧分数门槛（1.9.6）。模组说命中（ack=0x00）之后固件再按分数卡一道。
- *
- * 默认 150（2026-05-19 误接受报告后从 100 提上来的）。个别用户的真实匹配
- * 分数中位数只有 160 左右，150 把四成触摸拒掉（2026-12-12 诊断日志：模组
- * 认出正确槽位 95% 以上，分数 71–385）。App 的「提高识别度」开关把门槛放到
- * 100，换来的是安全余量变小，所以：
- *   - 只有用户显式打开才放宽，且改这个开关本身要过指纹门；
- *   - 只有确认模组的 ScoreLevel 是最严一档（5）才放宽。05-19 那次误接受
- *     怀疑的根因就是 ScoreLevel 没写进去、模组停在默认 3，那种状态下
- *     100–150 分段会出现误匹配。读不到或不是 5 时一律按 150。 */
-#define FP_SCORE_FLOOR_DEFAULT  150
-#define FP_SCORE_FLOOR_RELAXED  100
-
-static inline uint16_t fp_policy_score_floor(bool relaxed, uint8_t score_level)
+/* SEARCH returns a two-byte slot and a two-byte diagnostic score, both big-endian. */
+static inline bool fp_decode_search_result(uint8_t ack, const uint8_t *data, uint16_t len,
+                                          fp_search_result_t *result)
 {
-    return (relaxed && score_level == FP_TARGET_SCORE_LEVEL)
-           ? FP_SCORE_FLOOR_RELAXED : FP_SCORE_FLOOR_DEFAULT;
+    if(ack != FP_ACK_SUCCESS || len != 4) return false;
+    result->page_id = ((uint16_t)data[0] << 8) | data[1];
+    result->match_score = ((uint16_t)data[2] << 8) | data[3];
+    return result->page_id < FP_SLOT_MAX;
+}
+
+/* A successful sensor reply must identify a currently enrolled user slot. */
+static inline bool fp_policy_enrolled_slot(uint16_t bitmap, uint16_t slot)
+{
+    return slot < FP_SLOT_MAX && (bitmap & (1u << slot)) != 0;
 }
 
 /* 登记第 n 次采集（从 1 数）之前模组该处于哪个注册逻辑模式：前

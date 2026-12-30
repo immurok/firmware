@@ -382,9 +382,6 @@ int fp_sleep(void);
  * @return FP_OK on success, FP_ERR_* on failure
  */
 int fp_set_score_level(uint8_t level);
-// 最近一次从模组读回的 ScoreLevel（0 = 没读到）。放宽分数门槛前要确认它是 5。
-uint8_t fp_score_level(void);
-
 /**
  * Set enrollment logic mode (system register 3, via PS_WriteReg).
  * 0 = no area control, 1 = require different area (0x28 on overlap),

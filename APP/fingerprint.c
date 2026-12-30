@@ -1149,11 +1149,6 @@ int fp_set_score_level(uint8_t level)
     return FP_ERR_FAIL;
 }
 
-uint8_t fp_score_level(void)
-{
-    return s_cur_score_level;
-}
-
 int fp_set_enroll_mode(uint8_t mode)
 {
     if (!s_powered_on || mode > 2) {
@@ -1425,14 +1420,14 @@ int fp_auto_identify(fp_search_result_t *result)
     // Module handles entire pipeline internally (capture + gen_char + search).
     // uart_recv calls TMOS_SystemProcess every ~15ms to keep BLE alive.
     uint8_t ack;
-    uint8_t resp[5];  // [param:1B][ID:2B][score:2B]
-    uint16_t resp_len = 5;
+    uint8_t resp[6];  // One extra byte detects an oversized final response.
+    uint16_t resp_len = sizeof(resp);
     int ret = fp_recv_ack(&ack, resp, &resp_len, 1500);
     if (ret != FP_OK) {
         return FP_ERR_TIMEOUT;
     }
 
-    if (ack == FP_ACK_SUCCESS && resp_len >= 5) {
+    if (ack == FP_ACK_SUCCESS && resp_len == 5 && resp[0] == 0x05) {
         // resp[0] = step param (0x05 = search), resp[1:2] = ID, resp[3:4] = score
         result->page_id = (resp[1] << 8) | resp[2];
         result->match_score = (resp[3] << 8) | resp[4];

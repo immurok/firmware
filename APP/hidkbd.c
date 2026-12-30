@@ -189,28 +189,12 @@ static uint8_t s_enroll_from_gate = 0;
 static uint8_t s_gate_preheat = 0;        // FP gate preheat: module powered, waiting for touch
 static uint8_t s_gate_fail_count = 0;      // FP match failure count in current gate session
 #define FP_GATE_MAX_RETRIES  3             // Max fingerprint attempts before gate failure
-// Firmware-side defense-in-depth: even with sensor ScoreLevel=5 (set in
-// fp_init), require MatchScore above this floor before trusting an ack=0x00
-// from SEARCH. R559S returns scores in roughly 0..400 range; a legitimate
-// match at level 5 typically scores 200+, a thin-feature false accept on a
-// short tap scores ~50-100. Bumped 100→150 after a user report (2026-05-19)
-// of false-accept passing the 100 floor on the lock-screen path while
-// gate-mode rejected the same finger — strongly suggests ScoreLevel write
-// silently failed on that boot and the chip stayed at default 3, where
-// false-match scores can land in 100-150 range. fp_set_score_level now also
-// verifies the write; the bumped MIN_SCORE is belt-and-suspenders.
-// 1.9.6: the floor is 150 by default and 100 when the user turned on "improve
-// recognition" in the App (IMMUROK_CMD_FP_TUNE, persisted in slot_meta flags)
-// AND the module's ScoreLevel is confirmed 5 — see fp_policy_score_floor().
-static uint8_t s_fp_relaxed = 0;
-#define FP_MIN_MATCH_SCORE   fp_policy_score_floor(s_fp_relaxed, fp_score_level())
-
 // 自学习（1.9.6）。手册 §4.4.2.2：一站式验证 PS_AutoIdentify（0x32）得分高于
 // 最高阈值、且目标模板不完整时，模组用这次采到的特征补模板的空白区域。
 // 手动三步搜索（GET_IMAGE/GEN_CHAR/SEARCH）不会学习，所以在一次正常命中、
 // 结果已经发给主机之后，趁手指还在，对命中的那个槽位再发一次 1:1 的 0x32：
 //   - 解锁快慢和判定逻辑都不变（结果早就发出去了），学习只是顺带的；
-//   - 只有过了固件门槛的命中才会走到这里，学不学、学多少由模组自己定；
+//   - 只有模组确认命中的槽位才会走到这里，学不学、学多少由模组自己定；
 //   - 有指纹门命令在等的那次触摸不学（紧接着要做 ECC / 登记 / 删除）。
 // 手指已经抬起时模组会一直等手指，FP_LEARN_TMO_MS 后发 PS_Cancel 收掉。
 // 学习期间没有抬指采样，长按锁屏顺延到学习结束（LOCK_HOLD_EVT 里的判断）。
@@ -341,8 +325,7 @@ static uint8_t s_fp_notify_pending = 0;     // Has pending notification awaiting
 // 耗时），用来查「某些用户识别率低」到底是图像质量、模板还是门槛的问题。
 // 同时主动匹配不发 0x21、切换指纹不切主机：调试页里的触摸只测不办事。
 // 带 60 秒有效期，App 续期；App 崩了/页面没关干净也不会把解锁永久关掉。
-#define FP_DIAG_MATCH        0   // 命中且分数过线
-#define FP_DIAG_BELOW_FLOOR  1   // 模组说命中，但分数低于 FP_MIN_MATCH_SCORE
+#define FP_DIAG_MATCH        0   // Sensor match; code 1 is reserved for older firmware.
 #define FP_DIAG_NO_MATCH     2   // 模组搜索未命中（ack 多为 0x09）
 #define FP_DIAG_NO_IMAGE     3   // 超时没搜成：ack=最后一次 GenChar 失败码（0x06 太乱 / 0x07 太小），0=没采到图
 #define FP_DIAG_NO_FINGER    4   // 传感器上电后没看到手指（一碰即走）
@@ -1576,6 +1559,70 @@ static uint8_t scanRspData[] = {
     0 // 0dBm
 };
 
+// The last byte of the scan response is the signed Tx Power Level AD value.
+#define SCAN_RSP_TX_DBM (scanRspData[sizeof(scanRspData) - 1])
+
+static const struct {
+    int8_t dbm;
+    uint8_t level;
+} tx_power_levels[] = {
+    { -20, LL_TX_POWEER_MINUS_20_DBM }, { -15, LL_TX_POWEER_MINUS_15_DBM },
+    { -10, LL_TX_POWEER_MINUS_10_DBM }, {  -8, LL_TX_POWEER_MINUS_8_DBM },
+    {  -5, LL_TX_POWEER_MINUS_5_DBM },  {  -3, LL_TX_POWEER_MINUS_3_DBM },
+    {  -1, LL_TX_POWEER_MINUS_1_DBM },  {   0, LL_TX_POWEER_0_DBM },
+    {   1, LL_TX_POWEER_1_DBM },        {   2, LL_TX_POWEER_2_DBM },
+    {   3, LL_TX_POWEER_3_DBM },        {   4, LL_TX_POWEER_4_DBM },
+};
+#define TX_POWER_COUNT (sizeof(tx_power_levels) / sizeof(tx_power_levels[0]))
+static uint8_t s_tx_level = BLE_TX_POWER;
+
+static void load_tx_power(void)
+{
+    uint8_t saved = slot_meta_tx_power();
+    for(size_t i = 0; i < TX_POWER_COUNT; i++) {
+        if(tx_power_levels[i].level == saved && saved != s_tx_level) {
+            if(LL_SetTxPowerLevel(saved) == SUCCESS)
+                s_tx_level = saved;
+            break;
+        }
+    }
+    for(size_t i = 0; i < TX_POWER_COUNT; i++) {
+        if(tx_power_levels[i].level == s_tx_level) {
+            SCAN_RSP_TX_DBM = (uint8_t)tx_power_levels[i].dbm;
+            break;
+        }
+    }
+}
+
+static bStatus_t set_scan_tx_power(int8_t dbm)
+{
+    SCAN_RSP_TX_DBM = (uint8_t)dbm;
+    return GAPRole_SetParameter(GAPROLE_SCAN_RSP_DATA, sizeof(scanRspData), scanRspData);
+}
+
+static uint8_t set_tx_power(int8_t dbm)
+{
+    size_t i;
+    for(i = 0; i < TX_POWER_COUNT; i++)
+        if(tx_power_levels[i].dbm == dbm) break;
+    if(i == TX_POWER_COUNT) return IMMUROK_RSP_INVALID_PARAM;
+    if(immurok_tmos_nested()) return IMMUROK_RSP_BUSY;
+
+    uint8_t level = tx_power_levels[i].level;
+    if(level == s_tx_level)
+        return slot_meta_set_tx_power(level) == 0 ? IMMUROK_RSP_OK : SEC_ERR_INTERNAL;
+
+    int8_t previous_dbm = (int8_t)SCAN_RSP_TX_DBM;
+    if(LL_SetTxPowerLevel(level) != SUCCESS) return SEC_ERR_INTERNAL;
+    if(set_scan_tx_power(dbm) != SUCCESS || slot_meta_set_tx_power(level) != 0) {
+        LL_SetTxPowerLevel(s_tx_level);
+        set_scan_tx_power(previous_dbm);
+        return SEC_ERR_INTERNAL;
+    }
+    s_tx_level = level;
+    return IMMUROK_RSP_OK;
+}
+
 // Advertising data
 static uint8_t advertData[] = {
     // flags
@@ -1897,8 +1944,7 @@ void HidEmu_Init()
         // Set the GAP Role Parameters
         GAPRole_SetParameter(GAPROLE_ADVERT_ENABLED, sizeof(uint8_t), &initial_advertising_enable);
 
-        s_fp_relaxed = (slot_meta_flags() & SLOT_META_FLAG_FP_RELAXED) ? 1 : 0;
-
+        load_tx_power();
         advertData[ADV_QC_FLAGS_IDX] = qc_done_read() ? 0x01 : 0x00;
         GAPRole_SetParameter(GAPROLE_ADVERT_DATA, sizeof(advertData), advertData);
         GAPRole_SetParameter(GAPROLE_SCAN_RSP_DATA, sizeof(scanRspData), scanRspData);
@@ -3182,14 +3228,12 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
         // triggering fp_async_off_start. PS_Sleep then collides with the
         // in-flight SEARCH response on UART1, parser parses the interleaved
         // bytes as a malformed packet (e.g. raw_slot=96 score=32 observed
-        // 2026-05-19). MIN_SCORE catches that garbage, but the sensor is
-        // left in a bad state. case 3 (WAIT_LIFT) already does this at its
-        // own top; case 0/1/2 were missing the call.
+        // 2026-05-19), leaving the sensor in a bad state. Refresh the timer
+        // here for all search and lift states.
         fp_reset_power_timer();
 
         uint8_t ack = 0xFF;
-        uint16_t raw_page_id = 0;
-        uint16_t match_score = 0;
+        fp_search_result_t match = {0};
         int search_done = 0;  // 1 = search produced a final result
         uint8_t learn = 0;    // 1 = accepted match with no gated command waiting → self-learn
 
@@ -3197,8 +3241,7 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
         // === PSAutoIdentify: single command, module handles entire pipeline ===
         // uart_recv calls TMOS_SystemProcess every ~15ms internally to keep BLE alive.
         {
-            fp_search_result_t ai_result;
-            int ret = fp_auto_identify(&ai_result);
+            int ret = fp_auto_identify(&match);
             WWDG_SetCounter(0);
 #if HAS_RGB_LED
             // Gate/auth mode: keep green blink for retry indication
@@ -3211,17 +3254,8 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
 
             if(ret == FP_OK) {
                 ack = 0x00;
-                raw_page_id = ai_result.page_id;
-                match_score = ai_result.match_score;
                 search_done = 1;
                 PRINT("AutoIdentify matched in %dms\n", (int)search_ms);
-                // Same firmware-side score floor as the manual SEARCH path.
-                if(match_score < FP_MIN_MATCH_SCORE) {
-                    PRINT("AutoIdentify score %d < %d, rejecting\n",
-                          match_score, FP_MIN_MATCH_SCORE);
-                    ack = FP_ACK_NOT_FOUND;
-                    raw_page_id = 0;
-                }
             } else if(ret == FP_ERR_NOT_FOUND) {
                 ack = FP_ACK_NOT_FOUND;
                 search_done = 1;
@@ -3545,8 +3579,8 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
                     tmos_start_task(hidEmuTaskId, FP_SEARCH_EVT, FP_SEARCH_POLL_TICKS);
                     return (events ^ FP_SEARCH_EVT);
                 }
-                uint8_t search_result[4];
-                uint16_t result_len = 4;
+                uint8_t search_result[5];
+                uint16_t result_len = sizeof(search_result);
                 ret = fp_try_parse_packet(&ack, search_result, &result_len);
                 WWDG_SetCounter(0);
                 if(ret == FP_ERR_TIMEOUT) {
@@ -3560,25 +3594,9 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
                     ack = 0xFF;
                 }
                 s_search_substate = 0;
-                if(ret == FP_OK && ack == 0x00) {
-                    raw_page_id = (search_result[0] << 8) | search_result[1];
-                    match_score = (search_result[2] << 8) | search_result[3];
-                    // Defense-in-depth: sensor said match, but if score is
-                    // below the firmware floor, treat as no-match. Catches
-                    // chips that defaulted to ScoreLevel < 5 before fp_init
-                    // could write the strict level (e.g. on first boot
-                    // before the WriteReg lands).
-                    fp_diag_report(match_score < FP_MIN_MATCH_SCORE ? FP_DIAG_BELOW_FLOOR : FP_DIAG_MATCH,
-                                   ack, raw_page_id, match_score);
-                    if(match_score < FP_MIN_MATCH_SCORE) {
-                        PRINT("FP score %d < %d, rejecting (raw_slot=%d)\n",
-                              match_score, FP_MIN_MATCH_SCORE, raw_page_id);
-                        ack = FP_ACK_NOT_FOUND;
-                        raw_page_id = 0;
-                    }
-                } else {
-                    fp_diag_report(FP_DIAG_NO_MATCH, ack, 0, 0);
-                }
+                if(ack == FP_ACK_SUCCESS &&
+                   (ret != FP_OK || !fp_decode_search_result(ack, search_result, result_len, &match)))
+                    ack = 0xFF;
                 search_done = 1;
                 break;  // fall through to shared result handling
             }
@@ -3776,8 +3794,12 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
             return (events ^ FP_SEARCH_EVT);
         }
 
+        if(ack == FP_ACK_SUCCESS && !fp_policy_enrolled_slot(g_cached_fp_bitmap, match.page_id))
+            ack = FP_ACK_NOT_FOUND;
+        fp_diag_report(ack == FP_ACK_SUCCESS ? FP_DIAG_MATCH : FP_DIAG_NO_MATCH,
+                       ack, match.page_id, match.match_score);
         do {
-            if(ack == 0x00)
+            if(ack == FP_ACK_SUCCESS)
             {
                 // Ignore duplicate matches while ECC is pending/running
                 if(s_long_op_busy) {
@@ -3786,21 +3808,8 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
                     break;
                 }
 
-                // Defense in depth: if the cached bitmap says no fingerprint
-                // is enrolled but the module reported ack=0x00 with some
-                // page_id, treat it as a hardware glitch. The downstream
-                // proactive-match path would otherwise sign and emit a 0x21
-                // unlock notification, letting the App unlock the screen
-                // even though no legitimate user fingerprint exists. Drop
-                // it; ENROLL/DELETE keep g_cached_fp_bitmap accurate.
-                if(g_cached_fp_bitmap == 0) {
-                    PRINT("FP match ignored: no fingerprint enrolled (raw_slot=%d)\n", raw_page_id);
-                    fp_reset_power_timer();
-                    break;
-                }
-
                 // Convert physical slot to user finger ID
-                uint16_t page_id = FP_FINGER_ID(raw_page_id);
+                uint16_t page_id = FP_FINGER_ID(match.page_id);
 
                 // 双主机：专用切换指纹只切主机，绝不落入下面任何一条认证
                 // 路径。放在这里（LED / 优先级分发之前）就是为了让它无法
@@ -3879,7 +3888,7 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
                 fp_led_off();
 #endif
                 s_gate_fail_count = 0;
-                PRINT("FP matched! raw_slot=%d, finger_id=%d, score=%d\n", raw_page_id, page_id, match_score);
+                PRINT("FP matched! raw_slot=%d, finger_id=%d, score=%d\n", match.page_id, page_id, match.match_score);
                 learn = (s_pending_cmd == 0);
 
                 // Gate 场景的 LOCK_HOLD 抑制: pending_cmd / pending_auth 紧接着
@@ -3958,22 +3967,6 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
                         ImmurokService_SendResponse(rspBuf, 1);
                         s_factory_reset_pending = 1;
                         tmos_start_task(hidEmuTaskId, FP_POWER_OFF_EVT, 320);  // 200ms
-                        break;
-                    }
-                    case IMMUROK_CMD_FP_TUNE:
-                    {
-                        uint8_t on = s_pending_payload[0];
-                        uint8_t f = slot_meta_flags();
-                        f = on ? (f | SLOT_META_FLAG_FP_RELAXED)
-                               : (uint8_t)(f & ~SLOT_META_FLAG_FP_RELAXED);
-                        if(slot_meta_set_flags(f) == 0) {
-                            s_fp_relaxed = on;
-                            rspBuf[0] = IMMUROK_RSP_OK;
-                        } else {
-                            rspBuf[0] = SEC_ERR_INTERNAL;
-                        }
-                        PRINT("FP_TUNE relaxed=%d rsp=0x%02X\n", on, rspBuf[0]);
-                        ImmurokService_SendResponse(rspBuf, 1);
                         break;
                     }
                     case IMMUROK_CMD_KEY_DELETE:
@@ -4251,7 +4244,7 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
             s_search_state = 3;
 #if FP_SELF_LEARN
             if(learn) {
-                s_learn_page = raw_page_id;
+                s_learn_page = match.page_id;
                 s_search_state = 4;
                 s_search_substate = 0;
             }
@@ -4806,8 +4799,8 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
                 return (events ^ FP_ENROLL_EVT);
             }
 
-            uint8_t search_result[4] = {0};
-            uint16_t result_len = 4;
+            uint8_t search_result[5];
+            uint16_t result_len = sizeof(search_result);
             int ret = fp_try_parse_packet(&ack, search_result, &result_len);
             WWDG_SetCounter(0);
             if(ret == FP_ERR_TIMEOUT) {
@@ -4819,11 +4812,10 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
             }
             s_enroll_substate = 0;
 
-            if(ret == FP_OK && ack == FP_ACK_SUCCESS && result_len == 4) {
-                uint16_t hit_slot  = (search_result[0] << 8) | search_result[1];
-                uint16_t hit_score = (search_result[2] << 8) | search_result[3];
-                if(hit_score >= FP_MIN_MATCH_SCORE && fp_policy_enroll_duplicate(FP_SLOT(s_enroll_page_id), hit_slot)) {
-                    PRINT("ENROLL_EVT: duplicate of slot %d (score %d), abort\n", hit_slot, hit_score);
+            fp_search_result_t hit;
+            if(ret == FP_OK && fp_decode_search_result(ack, search_result, result_len, &hit)) {
+                if(fp_policy_enroll_duplicate(FP_SLOT(s_enroll_page_id), hit.page_id)) {
+                    PRINT("ENROLL_EVT: duplicate of slot %d, abort\n", hit.page_id);
                     // Leave the module in spread mode if we stopped on the
                     // last capture (step 0 would re-assert it anyway).
                     fp_set_enroll_mode(FP_ENROLL_LOGIC_MODE);
@@ -6076,7 +6068,6 @@ static fp_gate_cat_t fp_gate_cat_for_cmd(uint8_t cmd)
     case IMMUROK_CMD_AUTH_REQUEST: return FP_CAT_AUTH;
     case IMMUROK_CMD_ENROLL_START:
     case IMMUROK_CMD_DELETE_FP:
-    case IMMUROK_CMD_FP_TUNE:
     case IMMUROK_CMD_FACTORY_RESET: return FP_CAT_ADMIN;
     default: return FP_CAT_KEYSTORE;
     }
@@ -6326,6 +6317,7 @@ static void HidEmu_ImmurokCommandCB(uint16_t connHandle, uint8_t *pData, uint8_t
         switch(cmd) {
         case IMMUROK_CMD_GET_STATUS:
         case IMMUROK_CMD_GET_BATT_RAW:    // read-only batt data, no FP gate needed
+        case IMMUROK_CMD_TX_POWER:        // radio setting on the paired slot
         case IMMUROK_CMD_GET_CONN_PARAMS: // read-only link params, no FP gate needed
         case IMMUROK_CMD_FP_LIST:
         case IMMUROK_CMD_ENROLL_START:    // first-time enrollment must be allowed
@@ -6366,6 +6358,14 @@ static void HidEmu_ImmurokCommandCB(uint16_t connHandle, uint8_t *pData, uint8_t
         Batt_GetParameter(BATT_PARAM_LEVEL, &batt_lvl);
         if(batt_lvl < LOW_BATT_REJECT_PCT) {
             switch(cmd) {
+            case IMMUROK_CMD_TX_POWER:
+                if(payloadLen == 1 && len == 3) {
+                    rspBuf[0] = cmd;
+                    rspBuf[1] = SEC_ERR_LOW_BATTERY;
+                    ImmurokService_SendResponse(rspBuf, 2);
+                    return;
+                }
+                break;
             case IMMUROK_CMD_KEY_WRITE:
             case IMMUROK_CMD_KEY_COMMIT:
             case IMMUROK_CMD_KEY_DELETE:
@@ -6503,6 +6503,19 @@ static void HidEmu_ImmurokCommandCB(uint16_t connHandle, uint8_t *pData, uint8_t
         }
         break;
 
+    case IMMUROK_CMD_TX_POWER:
+        rspBuf[0] = cmd;
+        rspBuf[1] = IMMUROK_RSP_INVALID_PARAM;
+        rspLen = 2;
+        if(len == 2 + payloadLen && payloadLen <= 1) {
+            rspBuf[1] = payloadLen ? set_tx_power((int8_t)pData[2]) : IMMUROK_RSP_OK;
+            if(rspBuf[1] == IMMUROK_RSP_OK) {
+                rspBuf[2] = SCAN_RSP_TX_DBM;
+                rspLen = 3;
+            }
+        }
+        break;
+
     case IMMUROK_CMD_FP_DIAG:
         // Payload: [on:1]。重发即续期。
         if(payloadLen < 1) {
@@ -6512,28 +6525,6 @@ static void HidEmu_ImmurokCommandCB(uint16_t connHandle, uint8_t *pData, uint8_t
         s_fp_diag = pData[2] ? 1 : 0;
         s_fp_diag_start = TMOS_GetSystemClock();
         rspBuf[0] = IMMUROK_RSP_OK;
-        break;
-
-    case IMMUROK_CMD_FP_TUNE:
-        // Payload: [op:1]。0xFF 查询；0 / 1 关 / 开，过指纹门后落盘。
-        // 降低门槛是降安全余量的操作，必须由已登记的指纹确认；没有认证指纹
-        // 能过门时直接拒（那时也没有什么可放宽的）。
-        if(payloadLen < 1) {
-            rspBuf[0] = IMMUROK_RSP_INVALID_PARAM;
-        } else if(pData[2] == 0xFF) {
-            rspBuf[0] = IMMUROK_RSP_OK;
-            rspBuf[1] = s_fp_relaxed;
-            rspLen = 2;
-        } else if(pData[2] > 1 || !fp_policy_gate_required(fp_user_bitmap())) {
-            rspBuf[0] = IMMUROK_RSP_INVALID_PARAM;
-        } else {
-            s_pending_cmd = IMMUROK_CMD_FP_TUNE;
-            s_pending_cmd_start = TMOS_GetSystemClock();
-            s_pending_payload[0] = pData[2];
-            s_pending_payload_len = 1;
-            fp_gate_enter();
-            rspBuf[0] = IMMUROK_RSP_WAIT_FP;
-        }
         break;
 
     case IMMUROK_CMD_FP_LIST:

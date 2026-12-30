@@ -33,6 +33,7 @@ extern "C" {
 // 字节序与 0xF0 PARAM_UPDATE 通知一致（BE）；响应采用 [cmd][status][data]
 // 双前缀风格（同 SLOT_STATUS，新命令一律用这个格式）。
 #define IMMUROK_CMD_GET_CONN_PARAMS 0x03
+#define IMMUROK_CMD_TX_POWER        0x04  // Empty: read. One signed dBm byte: set and persist.
 #define IMMUROK_CMD_ENROLL_START    0x10
 #define IMMUROK_CMD_ENROLL_CANCEL  0x11
 #define IMMUROK_CMD_DELETE_FP       0x12
@@ -41,12 +42,7 @@ extern "C" {
 // 用 IMMUROK_NTF_FP_DIAG 上报，主动匹配不再发 0x21（不解锁、不切主机）。
 // 60 秒自动失效，App 在调试页开着时定期重发续期；断连即关。
 #define IMMUROK_CMD_FP_DIAG         0x14
-// 指纹识别调节（1.9.6+）。载荷 [op:1]：
-//   0xFF 查询 → [OK][relaxed]，不过门
-//   0 / 1 关 / 开「提高识别度」（分数门槛 150 → 100）→ [WAIT_FP]，指纹通过后
-//         落盘并回 1 字节状态（与其它指纹门命令相同）
-// 旧固件回 UNKNOWN_CMD，App 据此隐藏开关。
-#define IMMUROK_CMD_FP_TUNE         0x15
+// 0x15 was FP_TUNE in firmware 1.9.6 and 1.9.7. Reserved.
 #define IMMUROK_CMD_FP_MATCH_ACK    0x22
 // MCU → App: [0x24][code][ack][slot][score:2 LE][ms:2 LE]，仅诊断模式下发。
 //   code: FP_DIAG_*（见 hidkbd.c）；ack: 模组原始确认码；ms: 触摸起算的耗时

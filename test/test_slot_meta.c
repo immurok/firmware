@@ -155,42 +155,66 @@ static void test_reset_clears_gen_and_peer(void)
     CHECK(slot_meta_get_peer(IMMUROK_SLOT_1, &t, out) == -1, "peer cleared after reset");
 }
 
-static void test_flags_default_zero_and_persist(void)
+/* A checksummed 1.9.6 page with FP_TUNE enabled and a saved second peer. */
+static void test_tx_power_upgrade(void)
 {
+    uint8_t page[32] = {
+        0x49, 0x4D, 0x53, 0x4D, 0x02, 0x00, 0x00, 0x01,
+        0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x01, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x23, 0x01, 0x14, 0x96,
+    };
+    uint8_t addr[6], type;
+    uint8_t expected[6] = {1, 2, 3, 4, 5, 6};
     fake_eeprom_reset();
-    CHECK(slot_meta_flags() == 0, "blank page -> flags 0");
-    CHECK(slot_meta_set_flags(SLOT_META_FLAG_FP_RELAXED) == 0, "set ok");
-    CHECK(slot_meta_flags() == SLOT_META_FLAG_FP_RELAXED, "flag reads back");
-    CHECK(slot_meta_set_flags(0) == 0, "clear ok");
-    CHECK(slot_meta_flags() == 0, "flag cleared");
+    EEPROM_WRITE(SLOT_META_ADDR, page, sizeof(page));
+    CHECK(slot_meta_tx_power() == 0, "legacy FP_TUNE does not set radio power");
+    CHECK(slot_meta_set_tx_power(0x3B) == 0, "save +4 dBm after upgrade");
+    CHECK(slot_meta_gen(IMMUROK_SLOT_1) == 2, "preserve host generation");
+    CHECK(slot_meta_get_peer(IMMUROK_SLOT_2, &type, addr) == 0 && type == 1 &&
+          memcmp(addr, expected, sizeof(addr)) == 0, "preserve paired peer");
+    uint32_t erases = fake_eeprom_erase_count(SLOT_META_ADDR);
+    CHECK(slot_meta_set_tx_power(0x3B) == 0 && fake_eeprom_erase_count(SLOT_META_ADDR) == erases,
+          "repeating a power setting does not erase flash");
 }
 
-static void test_flags_keep_gen_and_peer(void)
+static void test_tx_power_default_zero_and_persist(void)
+{
+    fake_eeprom_reset();
+    CHECK(slot_meta_tx_power() == 0, "blank page -> power unset");
+    CHECK(slot_meta_set_tx_power(0x3B) == 0, "set ok");
+    CHECK(slot_meta_tx_power() == 0x3B, "power reads back");
+    CHECK(slot_meta_set_tx_power(0) == 0, "clear ok");
+    CHECK(slot_meta_tx_power() == 0, "power cleared");
+}
+
+static void test_tx_power_keep_gen_and_peer(void)
 {
     uint8_t addr[6] = {1, 2, 3, 4, 5, 6}, out[6], t = 0;
     fake_eeprom_reset();
     slot_meta_bump_gen(IMMUROK_SLOT_2);
     slot_meta_set_peer(IMMUROK_SLOT_1, 1, addr);
-    CHECK(slot_meta_set_flags(SLOT_META_FLAG_FP_RELAXED) == 0, "set ok");
-    CHECK(slot_meta_gen(IMMUROK_SLOT_2) == 1, "gen survives a flag write");
-    CHECK(slot_meta_get_peer(IMMUROK_SLOT_1, &t, out) == 0 && memcmp(out, addr, 6) == 0, "peer survives a flag write");
+    CHECK(slot_meta_set_tx_power(0x3B) == 0, "set ok");
+    CHECK(slot_meta_gen(IMMUROK_SLOT_2) == 1, "gen survives a power write");
+    CHECK(slot_meta_get_peer(IMMUROK_SLOT_1, &t, out) == 0 && memcmp(out, addr, 6) == 0, "peer survives a power write");
     slot_meta_bump_gen(IMMUROK_SLOT_1);
-    CHECK(slot_meta_flags() == SLOT_META_FLAG_FP_RELAXED, "flag survives a gen bump");
+    CHECK(slot_meta_tx_power() == 0x3B, "power survives a gen bump");
 }
 
-static void test_flags_cleared_by_reset(void)
+static void test_tx_power_cleared_by_reset(void)
 {
     fake_eeprom_reset();
-    slot_meta_set_flags(SLOT_META_FLAG_FP_RELAXED);
+    slot_meta_set_tx_power(0x3B);
     slot_meta_reset();
-    CHECK(slot_meta_flags() == 0, "factory reset puts the floor back to default");
+    CHECK(slot_meta_tx_power() == 0, "factory reset clears the radio power override");
 }
 
 int main(void)
 {
-    RUN(test_flags_default_zero_and_persist);
-    RUN(test_flags_keep_gen_and_peer);
-    RUN(test_flags_cleared_by_reset);
+    RUN(test_tx_power_upgrade);
+    RUN(test_tx_power_default_zero_and_persist);
+    RUN(test_tx_power_keep_gen_and_peer);
+    RUN(test_tx_power_cleared_by_reset);
     RUN(test_blank_gen_is_zero);
     RUN(test_bump_persists);
     RUN(test_bad_slot_rejected);

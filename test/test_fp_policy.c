@@ -71,17 +71,35 @@ static void test_enroll_duplicate_only_across_kinds(void)
     CHECK(!fp_policy_enroll_duplicate(FP_SWITCH_SLOT, FP_SWITCH_SLOT), "re-enrolling the switch slot, hit itself -> not a duplicate");
 }
 
-/* 1.9.6：「提高识别度」把门槛从 150 放到 100，但只在模组 ScoreLevel 确认是 5 时。 */
-static void test_score_floor(void)
+static void test_sensor_scores(void)
 {
-    CHECK(fp_policy_score_floor(false, 5) == 150, "default floor is 150");
-    CHECK(fp_policy_score_floor(true, 5) == 100, "relaxed + level 5 -> 100");
-    CHECK(fp_policy_score_floor(true, 3) == 150, "relaxed but module at level 3 -> stay 150");
-    CHECK(fp_policy_score_floor(true, 0) == 150, "relaxed but level unknown -> stay 150");
-    CHECK(fp_policy_score_floor(false, 3) == 150, "not relaxed, level 3 -> 150");
+    const uint16_t scores[] = {0, 1, 99, 100, 149, 150, 385};
+    uint8_t data[4] = {0, FP_SWITCH_SLOT, 0, 0};
+    fp_search_result_t hit;
+    for(size_t i = 0; i < sizeof(scores) / sizeof(scores[0]); i++) {
+        data[2] = (uint8_t)(scores[i] >> 8);
+        data[3] = (uint8_t)scores[i];
+        CHECK(fp_decode_search_result(FP_ACK_SUCCESS, data, 4, &hit), "sensor match accepted");
+        CHECK(hit.page_id == FP_SWITCH_SLOT && hit.match_score == scores[i], "diagnostic score preserved");
+        CHECK(fp_policy_enroll_duplicate(0, hit.page_id), "switch/auth conflict at any score");
+    }
+    CHECK(!fp_decode_search_result(FP_ACK_NOT_FOUND, data, 4, &hit), "sensor rejected");
+    CHECK(!fp_decode_search_result(FP_ACK_SUCCESS, data, 3, &hit), "short result");
+    CHECK(!fp_decode_search_result(FP_ACK_SUCCESS, data, 5, &hit), "long result");
+    data[1] = FP_SLOT_MAX;
+    CHECK(!fp_decode_search_result(FP_ACK_SUCCESS, data, 4, &hit), "out-of-range result");
 }
 
-/* 1.9.6：进模板的 9 次（5 次分角度 + 4 次边缘）都要求换位置（mode 1）。 */
+static void test_sensor_match_slot(void)
+{
+    CHECK(fp_policy_enrolled_slot(1, 0), "enrolled slot zero");
+    CHECK(fp_policy_enrolled_slot(1u << FP_SWITCH_SLOT, FP_SWITCH_SLOT), "enrolled switch slot");
+    CHECK(!fp_policy_enrolled_slot(1, 1), "empty slot");
+    CHECK(!fp_policy_enrolled_slot(0, 0), "empty database");
+    CHECK(!fp_policy_enrolled_slot(0xFFFF, FP_SLOT_MAX), "outside user slots");
+    CHECK(!fp_policy_enrolled_slot(0xFFFF, 0xFFFF), "invalid sensor slot");
+}
+
 static void test_enroll_mode_per_capture(void)
 {
     CHECK(fp_policy_enroll_mode(1) == 1, "capture 1 spread");
@@ -107,7 +125,8 @@ static void test_revoke_lift(void)
 int main(void)
 {
     RUN(test_revoke_lift);
-    RUN(test_score_floor);
+    RUN(test_sensor_scores);
+    RUN(test_sensor_match_slot);
     RUN(test_enroll_mode_per_capture);
     RUN(test_enroll_duplicate_only_across_kinds);
     RUN(test_gate_required_only_with_auth_finger);
