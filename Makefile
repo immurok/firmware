@@ -134,6 +134,7 @@ C_DEFS_COMMON = \
 	-DCH592 \
 	-DBLE_MAC=FALSE \
 	-DBLE_SNV_NUM=2 \
+	-DBLE_TX_POWER=LL_TX_POWEER_4_DBM \
 	-DDCDC_ENABLE=TRUE \
 	-DBLE_MEMHEAP_SIZE=$(BLE_MEMHEAP) \
 	-DBLE_BUFF_MAX_LEN=251 \
@@ -151,27 +152,24 @@ C_DEFS_COMMON = \
 	-DuECC_SUPPORT_COMPRESSED_POINT=1 \
 	-DuECC_VLI_NATIVE_LITTLE_ENDIAN=1
 
-# Debug build: serial output enabled, sleep disabled, higher TX power
+# Debug build: serial output enabled, sleep disabled
 C_DEFS_DEBUG = \
 	$(C_DEFS_COMMON) \
 	-DDEBUG=3 \
 	-DLOG_VERBOSE=1 \
-	-DHAL_SLEEP=FALSE \
-	-DBLE_TX_POWER=LL_TX_POWEER_4_DBM
+	-DHAL_SLEEP=FALSE
 
-# Release build: no serial output, sleep enabled, lower TX power
+# Release build: no serial output, sleep enabled
 C_DEFS_RELEASE = \
 	$(C_DEFS_COMMON) \
-	-DHAL_SLEEP=TRUE \
-	-DBLE_TX_POWER=LL_TX_POWEER_0_DBM
+	-DHAL_SLEEP=TRUE
 
 # Release-debug build: sleep enabled WITH serial output (for diagnosing sleep issues)
 C_DEFS_RELEASE_DEBUG = \
 	$(C_DEFS_COMMON) \
 	-DDEBUG=3 \
 	-DLOG_VERBOSE=0 \
-	-DHAL_SLEEP=TRUE \
-	-DBLE_TX_POWER=LL_TX_POWEER_0_DBM
+	-DHAL_SLEEP=TRUE
 
 # Select build mode (default: debug)
 ifdef RELEASE_DEBUG

@@ -94,7 +94,7 @@ Self-generated keys are yours alone: a device running official immurok firmware 
 
 ## Hardware Versions
 
-Pass `VER=<n>` to select the GPIO mapping for your board revision. The default is `VER=6`, the current production hardware:
+Build the application firmware with `VER=6`, the only maintained board revision. The Makefile and OTA scripts default to this revision.
 
 | VER | Board | Notes |
 |-----|-------|-------|
@@ -102,15 +102,14 @@ Pass `VER=<n>` to select the GPIO mapping for your board revision. The default i
 | 5 | Rev.3 pre-production | same pinout, no tamper-switch handling |
 | 0/2/3 | Internal prototypes | different pinouts, not publicly available |
 
-The LED, button and sensor-enable pins differ between revisions, so firmware built for the wrong `VER` leaves the device apparently dead. If unsure, use the default.
+The LED, button and sensor-enable pins differ between revisions, so firmware built for the wrong board can leave the device apparently unresponsive.
 
 ## Build
 
 ```bash
-make                    # Debug (serial output, no sleep)
-make RELEASE_DEBUG=1    # Release-debug (serial output + sleep)
-make RELEASE=1          # Release (no serial, sleep enabled)
-make RELEASE=1 VER=5    # Build for a specific hardware revision
+make VER=6                  # Debug (serial output, no sleep)
+make VER=6 RELEASE_DEBUG=1  # Release-debug (serial output + sleep)
+make VER=6 RELEASE=1        # Release (no serial, sleep enabled)
 ```
 
 This produces the application image only. For a complete flashable image (JumpIAP + application + IAP bootloader combined) and the `.imfw` OTA package, use `../ota/build-ota.sh` — see [ota/README.md](https://github.com/immurok/ota#readme).
