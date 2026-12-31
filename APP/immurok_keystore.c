@@ -14,6 +14,8 @@
 #include "immurok_keystore.h"
 #include "immurok_rng.h"
 #include "immurok_entropy.h"
+#include "immurok_ssh_crypto.h"
+#include "monocypher.h"
 #include "immurok_scratch.h"
 #include "CH59x_common.h"
 #include "CONFIG.h"
@@ -38,6 +40,14 @@ extern void uECC_set_watchdog_cb(void (*cb)(void));
 #define API_HEADER_ADDR     0x4000
 #define API_ENTRIES_ADDR    0x400C  // API_HEADER_ADDR + sizeof(keystore_header_t)
 
+#define SSH_EXT_BASE_ADDR   0x7400
+#define SSH_EXT_PAGE_SIZE   256
+#define SSH_EXT_RECORD_SIZE 160
+#define SSH_EXT_MAGIC       0x584B5353UL
+#define SSH_EXT_ALG_OFFSET  4
+#define SSH_EXT_DATA_OFFSET 8
+#define SSH_EXT_CHECKSUM_OFFSET (SSH_EXT_DATA_OFFSET + SSH_EXT_RECORD_SIZE)
+
 // Block boundaries for erase operations
 #define SSH_BLOCK_START     0x0000  // Block 0 (shared with security data)
 #define OTP_BLOCK_START     0x1000  // Blocks 1-3
@@ -48,7 +58,11 @@ extern void uECC_set_watchdog_cb(void (*cb)(void));
 // ============================================================================
 
 // 4KB work buffer for read-modify-write operations (also used by immurok_security.c)
+#ifdef IMMUROK_HOST_TEST
+uint8_t immurok_keystore_work_buf[4096] __attribute__((aligned(4)));
+#else
 uint8_t immurok_keystore_work_buf[4096] __attribute__((section(".stack_guard"), aligned(4)));
+#endif
 
 /* 双主机借用了 work_buf 的头 288 字节当临时 scratch（见
  * APP/include/immurok_scratch.h）。keystore 的块操作会用掉整块，两者
@@ -108,12 +122,23 @@ static keystore_header_t s_headers[KEYSTORE_CAT_COUNT] __attribute__((aligned(4)
 static uint8_t s_initialized = 0;
 
 // Result buffer for SSH crypto operations (signature/public key)
-static uint8_t s_result_buf[64];
+static uint8_t s_result_buf[96];
 static uint8_t s_result_len = 0;
 
 // Static buffers for ECC operations (avoid stack overflow in TMOS task)
-static uint8_t s_ecc_privkey[32] __attribute__((aligned(4)));
+static uint8_t s_ecc_privkey[48] __attribute__((aligned(4)));
 static uint8_t s_ecc_entry[112] __attribute__((aligned(4)));  // 16B name + 64B pubkey + 32B privkey
+static uint8_t s_ssh_ext_count = 0;
+static uint8_t s_ssh_ext_corrupt = 0;
+static uint8_t s_stage_is_ext = 0;
+static uint8_t s_stage_algorithm = KEYSTORE_SSH_ALG_P256;
+
+static int get_section_params(uint8_t cat,
+                              uint32_t *header_addr, uint32_t *entries_addr,
+                              uint16_t *entry_size, uint16_t *max_entries,
+                              uint32_t *magic);
+static uint32_t compute_entries_checksum(uint32_t entries_addr, uint16_t count,
+                                         uint16_t entry_size);
 
 // ECC 长循环里的喂狗回调（immurok_ecc_fast.c 用）。只喂狗，不泵 TMOS。
 //
@@ -143,6 +168,142 @@ static uint32_t calc_checksum(const uint8_t *data, uint16_t len)
         sum = (sum << 1) | (sum >> 31);
     }
     return sum;
+}
+
+static int ssh_ext_record_data_len(uint8_t algorithm)
+{
+    switch (algorithm) {
+    case KEYSTORE_SSH_ALG_P384: return 160;
+    case KEYSTORE_SSH_ALG_ED25519: return 80;
+    default: return -1;
+    }
+}
+
+static int ssh_ext_page_load(uint8_t ext_idx, uint8_t *algorithm)
+{
+    if (ext_idx >= KEYSTORE_SSH_EXT_MAX)
+        return -1;
+
+    uint32_t addr = SSH_EXT_BASE_ADDR + (uint32_t)ext_idx * SSH_EXT_PAGE_SIZE;
+    uint32_t saved = __risc_v_disable_irq();
+    EEPROM_READ(addr, immurok_keystore_work_buf, SSH_EXT_CHECKSUM_OFFSET + 4);
+    __risc_v_enable_irq(saved);
+
+    uint32_t magic;
+    uint32_t expected_checksum;
+    memcpy(&magic, immurok_keystore_work_buf, sizeof(magic));
+    memcpy(&expected_checksum,
+           &immurok_keystore_work_buf[SSH_EXT_CHECKSUM_OFFSET],
+           sizeof(expected_checksum));
+    uint8_t alg = immurok_keystore_work_buf[SSH_EXT_ALG_OFFSET];
+    if (magic != SSH_EXT_MAGIC || ssh_ext_record_data_len(alg) < 0 ||
+        expected_checksum != calc_checksum(immurok_keystore_work_buf,
+                                           SSH_EXT_CHECKSUM_OFFSET))
+        return -1;
+
+    if (algorithm)
+        *algorithm = alg;
+    return 0;
+}
+
+static void ssh_ext_scan(void)
+{
+    s_ssh_ext_count = 0;
+    s_ssh_ext_corrupt = 0;
+
+    for (uint8_t i = 0; i < KEYSTORE_SSH_EXT_MAX; i++) {
+        uint32_t addr = SSH_EXT_BASE_ADDR + (uint32_t)i * SSH_EXT_PAGE_SIZE;
+        uint32_t magic = 0;
+        uint32_t saved = __risc_v_disable_irq();
+        EEPROM_READ(addr, &magic, sizeof(magic));
+        __risc_v_enable_irq(saved);
+
+        if (magic == 0xFFFFFFFFUL)
+            break;
+        if (ssh_ext_page_load(i, NULL) != 0) {
+            s_ssh_ext_corrupt = 1;
+            PRINT("SSH extension page %d is corrupt\n", i);
+            break;
+        }
+        s_ssh_ext_count++;
+    }
+}
+
+static uint32_t ssh_checksum_update(uint32_t sum, const uint8_t *data,
+                                    uint16_t len)
+{
+    for (uint16_t i = 0; i < len; i++) {
+        sum += data[i];
+        sum = (sum << 1) | (sum >> 31);
+    }
+    return sum;
+}
+
+static uint32_t ssh_combined_checksum(void)
+{
+    uint32_t checksum = s_headers[KEYSTORE_CAT_SSH].checksum;
+
+    if (!s_ssh_ext_count)
+        return checksum;
+
+    uint32_t header_addr, entries_addr, magic;
+    uint16_t entry_size, max_entries;
+    if (get_section_params(KEYSTORE_CAT_SSH, &header_addr, &entries_addr,
+                           &entry_size, &max_entries, &magic) != 0)
+        return 0;
+    (void)header_addr;
+    (void)max_entries;
+    (void)magic;
+
+    checksum = compute_entries_checksum(entries_addr,
+                                         s_headers[KEYSTORE_CAT_SSH].count,
+                                         entry_size);
+    for (uint8_t i = 0; i < s_ssh_ext_count; i++) {
+        uint32_t addr = SSH_EXT_BASE_ADDR + (uint32_t)i * SSH_EXT_PAGE_SIZE;
+        uint32_t saved = __risc_v_disable_irq();
+        EEPROM_READ(addr, immurok_keystore_work_buf, SSH_EXT_CHECKSUM_OFFSET);
+        __risc_v_enable_irq(saved);
+        checksum = ssh_checksum_update(checksum, immurok_keystore_work_buf,
+                                       SSH_EXT_CHECKSUM_OFFSET);
+    }
+    return checksum;
+}
+
+static int ssh_ext_page_write(uint8_t ext_idx, uint8_t algorithm,
+                              const uint8_t record[SSH_EXT_RECORD_SIZE])
+{
+    if (ext_idx >= KEYSTORE_SSH_EXT_MAX ||
+        ssh_ext_record_data_len(algorithm) < 0)
+        return -1;
+
+    uint8_t *page = immurok_keystore_work_buf;
+    memset(page, 0xFF, SSH_EXT_PAGE_SIZE);
+    uint32_t magic = SSH_EXT_MAGIC;
+    memcpy(page, &magic, sizeof(magic));
+    page[SSH_EXT_ALG_OFFSET] = algorithm;
+    page[5] = page[6] = page[7] = 0;
+    memcpy(&page[SSH_EXT_DATA_OFFSET], record, SSH_EXT_RECORD_SIZE);
+    uint32_t checksum = calc_checksum(page, SSH_EXT_CHECKSUM_OFFSET);
+    memcpy(&page[SSH_EXT_CHECKSUM_OFFSET], &checksum, sizeof(checksum));
+
+    uint32_t addr = SSH_EXT_BASE_ADDR + (uint32_t)ext_idx * SSH_EXT_PAGE_SIZE;
+    uint32_t saved = __risc_v_disable_irq();
+    uint8_t erase_ret = EEPROM_ERASE(addr, SSH_EXT_PAGE_SIZE);
+    uint8_t write_ret = (erase_ret == 0)
+        ? EEPROM_WRITE(addr, page, SSH_EXT_PAGE_SIZE) : 1;
+    __risc_v_enable_irq(saved);
+    return (erase_ret == 0 && write_ret == 0) ? 0 : -1;
+}
+
+static int ssh_ext_page_erase(uint8_t ext_idx)
+{
+    if (ext_idx >= KEYSTORE_SSH_EXT_MAX)
+        return -1;
+    uint32_t addr = SSH_EXT_BASE_ADDR + (uint32_t)ext_idx * SSH_EXT_PAGE_SIZE;
+    uint32_t saved = __risc_v_disable_irq();
+    uint8_t ret = EEPROM_ERASE(addr, SSH_EXT_PAGE_SIZE);
+    __risc_v_enable_irq(saved);
+    return ret == 0 ? 0 : -1;
 }
 
 // Get section parameters by category
@@ -357,9 +518,11 @@ void immurok_keystore_init(void)
         load_header(i);
         PRINT("  [%d] count=%d\n", i, s_headers[i].count);
     }
+    ssh_ext_scan();
 
     s_stage_cat = 0xFF;
     s_stage_idx = 0xFF;
+    s_stage_is_ext = 0;
     s_result_len = 0;
     s_initialized = 1;
 }
@@ -368,6 +531,11 @@ int immurok_keystore_count(uint8_t cat)
 {
     if (cat >= KEYSTORE_CAT_COUNT)
         return -1;
+    if (cat == KEYSTORE_CAT_SSH) {
+        if (s_ssh_ext_corrupt)
+            return -1;
+        return s_headers[cat].count + s_ssh_ext_count;
+    }
     return s_headers[cat].count;
 }
 
@@ -375,6 +543,11 @@ uint32_t immurok_keystore_checksum(uint8_t cat)
 {
     if (cat >= KEYSTORE_CAT_COUNT)
         return 0;
+    if (cat == KEYSTORE_CAT_SSH) {
+        if (s_ssh_ext_corrupt)
+            return 0;
+        return ssh_combined_checksum();
+    }
     return s_headers[cat].checksum;
 }
 
@@ -388,15 +561,40 @@ int immurok_keystore_read(uint8_t cat, uint8_t idx, uint8_t offset,
     if (get_section_params(cat, &h_addr, &e_addr, &e_size, &max_e, &magic) != 0)
         return -1;
 
-    if (idx >= s_headers[cat].count)
-        return -1;
+    if (cat == KEYSTORE_CAT_SSH && idx >= s_headers[cat].count) {
+        if (s_ssh_ext_corrupt || idx >= s_headers[cat].count + s_ssh_ext_count)
+            return -1;
+        uint8_t algorithm;
+        uint8_t ext_idx = idx - s_headers[cat].count;
+        if (ssh_ext_page_load(ext_idx, &algorithm) != 0 ||
+            (uint16_t)offset + len > ssh_ext_record_data_len(algorithm))
+            return -1;
+        memcpy(buf, &immurok_keystore_work_buf[SSH_EXT_DATA_OFFSET + offset], len);
+        return 0;
+    }
 
-    if ((uint16_t)offset + len > e_size)
+    if (idx >= s_headers[cat].count || (uint16_t)offset + len > e_size)
         return -1;
 
     uint32_t addr = e_addr + (uint32_t)idx * e_size + offset;
     EEPROM_READ(addr, buf, len);
     return 0;
+}
+
+int immurok_keystore_ssh_algorithm(uint8_t idx)
+{
+    if (s_ssh_ext_corrupt)
+        return -1;
+    if (idx < s_headers[KEYSTORE_CAT_SSH].count)
+        return KEYSTORE_SSH_ALG_P256;
+    if (idx >= s_headers[KEYSTORE_CAT_SSH].count + s_ssh_ext_count)
+        return -1;
+
+    uint8_t algorithm;
+    if (ssh_ext_page_load(idx - s_headers[KEYSTORE_CAT_SSH].count,
+                          &algorithm) != 0)
+        return -1;
+    return algorithm;
 }
 
 int immurok_keystore_stage(uint8_t cat, uint8_t idx, uint8_t offset,
@@ -409,6 +607,11 @@ int immurok_keystore_stage(uint8_t cat, uint8_t idx, uint8_t offset,
     if (get_section_params(cat, &h_addr, &e_addr, &e_size, &max_e, &magic) != 0)
         return -1;
 
+    if (cat == KEYSTORE_CAT_SSH &&
+        ((idx == 0xFF && s_headers[cat].count >= KEYSTORE_SSH_MAX) ||
+         (idx != 0xFF && idx >= s_headers[cat].count)))
+        return -1;
+
     if ((uint16_t)offset + len > e_size)
         return -1;
 
@@ -418,7 +621,7 @@ int immurok_keystore_stage(uint8_t cat, uint8_t idx, uint8_t offset,
     // can't see (OTP secret[32], SSH privkey[32]). Otherwise the buffer is
     // zeroed and a partial KEY_WRITE chain (e.g. App rewrites only name +
     // service for OTP rename) silently nukes the hidden secret on commit.
-    if (s_stage_cat != cat || s_stage_idx != idx) {
+    if (s_stage_is_ext || s_stage_cat != cat || s_stage_idx != idx) {
         if (idx != 0xFF && idx < s_headers[cat].count) {
             // IRQ-disable around EEPROM_READ — same defense-in-depth as
             // save_security_data / write_entry / save_header / etc. Without
@@ -439,6 +642,53 @@ int immurok_keystore_stage(uint8_t cat, uint8_t idx, uint8_t offset,
         }
         s_stage_cat = cat;
         s_stage_idx = idx;
+        s_stage_is_ext = 0;
+        s_stage_algorithm = KEYSTORE_SSH_ALG_P256;
+    }
+
+    memcpy(&s_stage_buf[offset], data, len);
+    return 0;
+}
+
+int immurok_keystore_stage_ext(uint8_t idx, uint8_t algorithm, uint8_t offset,
+                               const uint8_t *data, uint8_t len)
+{
+    int data_len = ssh_ext_record_data_len(algorithm);
+    uint8_t ext_idx;
+
+    if (s_ssh_ext_corrupt || data_len < 0 ||
+        (uint16_t)offset + len > (uint16_t)data_len)
+        return -1;
+
+    if (idx == 0xFF) {
+        if (s_headers[KEYSTORE_CAT_SSH].count + s_ssh_ext_count >=
+                KEYSTORE_SSH_TOTAL_MAX)
+            return -1;
+        ext_idx = s_ssh_ext_count;
+    } else {
+        if (idx < s_headers[KEYSTORE_CAT_SSH].count ||
+            idx >= s_headers[KEYSTORE_CAT_SSH].count + s_ssh_ext_count)
+            return -1;
+        ext_idx = idx - s_headers[KEYSTORE_CAT_SSH].count;
+    }
+
+    if (!s_stage_is_ext || s_stage_cat != KEYSTORE_CAT_SSH ||
+        s_stage_idx != idx || s_stage_algorithm != algorithm) {
+        if (idx != 0xFF) {
+            uint8_t stored_algorithm;
+            if (ssh_ext_page_load(ext_idx, &stored_algorithm) != 0 ||
+                stored_algorithm != algorithm)
+                return -1;
+            memcpy(s_stage_buf,
+                   &immurok_keystore_work_buf[SSH_EXT_DATA_OFFSET],
+                   SSH_EXT_RECORD_SIZE);
+        } else {
+            memset(s_stage_buf, 0, sizeof(s_stage_buf));
+        }
+        s_stage_cat = KEYSTORE_CAT_SSH;
+        s_stage_idx = idx;
+        s_stage_is_ext = 1;
+        s_stage_algorithm = algorithm;
     }
 
     memcpy(&s_stage_buf[offset], data, len);
@@ -458,6 +708,39 @@ int immurok_keystore_commit(uint8_t cat, uint8_t idx)
 
     if (get_section_params(cat, &h_addr, &e_addr, &e_size, &max_e, &magic) != 0)
         return -1;
+
+    if (s_stage_is_ext) {
+        if (cat != KEYSTORE_CAT_SSH || s_stage_cat != cat ||
+            s_stage_idx != idx || s_stage_algorithm == KEYSTORE_SSH_ALG_P256 ||
+            s_ssh_ext_corrupt)
+            return -1;
+
+        uint8_t ext_idx;
+        if (idx == 0xFF) {
+            if (s_headers[cat].count + s_ssh_ext_count >= KEYSTORE_SSH_TOTAL_MAX)
+                return -1;
+            ext_idx = s_ssh_ext_count;
+        } else {
+            if (idx < s_headers[cat].count ||
+                idx >= s_headers[cat].count + s_ssh_ext_count)
+                return -1;
+            ext_idx = idx - s_headers[cat].count;
+        }
+
+        int valid = (s_stage_algorithm == KEYSTORE_SSH_ALG_P384)
+            ? immurok_ssh_p384_validate(&s_stage_buf[112], &s_stage_buf[16])
+            : immurok_ssh_ed25519_validate(&s_stage_buf[48], &s_stage_buf[16]);
+        if (valid != 0 ||
+            ssh_ext_page_write(ext_idx, s_stage_algorithm, s_stage_buf) != 0)
+            return -1;
+
+        if (idx == 0xFF)
+            s_ssh_ext_count++;
+        s_stage_cat = 0xFF;
+        s_stage_idx = 0xFF;
+        s_stage_is_ext = 0;
+        return 0;
+    }
 
     // Verify staging matches
     if (s_stage_cat != cat || s_stage_idx != idx) {
@@ -507,6 +790,7 @@ int immurok_keystore_commit(uint8_t cat, uint8_t idx)
     // Clear staging
     s_stage_cat = 0xFF;
     s_stage_idx = 0xFF;
+    s_stage_is_ext = 0;
 
     return 0;
 }
@@ -522,6 +806,43 @@ int immurok_keystore_delete(uint8_t cat, uint8_t idx)
 
     if (get_section_params(cat, &h_addr, &e_addr, &e_size, &max_e, &magic) != 0)
         return -1;
+
+    if (cat == KEYSTORE_CAT_SSH &&
+        idx >= s_headers[cat].count) {
+        if (s_ssh_ext_corrupt ||
+            idx >= s_headers[cat].count + s_ssh_ext_count)
+            return -1;
+
+        uint8_t ext_idx = idx - s_headers[cat].count;
+        uint8_t last_idx = s_ssh_ext_count - 1;
+        if (ext_idx != last_idx) {
+            uint8_t algorithm;
+            if (ssh_ext_page_load(last_idx, &algorithm) != 0) {
+                s_ssh_ext_corrupt = 1;
+                return -1;
+            }
+            memcpy(s_stage_buf,
+                   &immurok_keystore_work_buf[SSH_EXT_DATA_OFFSET],
+                   SSH_EXT_RECORD_SIZE);
+            if (ssh_ext_page_write(ext_idx, algorithm, s_stage_buf) != 0) {
+                crypto_wipe(s_stage_buf, sizeof(s_stage_buf));
+                return -1;
+            }
+        }
+
+        if (ssh_ext_page_erase(last_idx) != 0) {
+            s_ssh_ext_corrupt = 1;
+            crypto_wipe(s_stage_buf, sizeof(s_stage_buf));
+            return -1;
+        }
+
+        s_ssh_ext_count--;
+        s_stage_cat = 0xFF;
+        s_stage_idx = 0xFF;
+        s_stage_is_ext = 0;
+        crypto_wipe(s_stage_buf, sizeof(s_stage_buf));
+        return 0;
+    }
 
     if (idx >= s_headers[cat].count)
         return -1;
@@ -624,7 +945,8 @@ int immurok_keystore_getpub(uint8_t idx, uint8_t *pub64)
 
 int immurok_keystore_generate_stage(const uint8_t *name16, uint8_t *pub64)
 {
-    if (s_headers[KEYSTORE_CAT_SSH].count >= KEYSTORE_SSH_MAX)
+    if (s_ssh_ext_corrupt ||
+        s_headers[KEYSTORE_CAT_SSH].count >= KEYSTORE_SSH_MAX)
         return -1;
 
     uECC_Curve curve = uECC_secp256r1();
@@ -664,6 +986,55 @@ int immurok_keystore_generate_stage(const uint8_t *name16, uint8_t *pub64)
     return new_idx;
 }
 
+int immurok_keystore_generate_ext_stage(uint8_t algorithm,
+                                         const uint8_t *name16,
+                                         uint8_t *public_key,
+                                         uint8_t *public_key_len)
+{
+    uint8_t key_len;
+    int new_idx;
+
+    if (!name16 || !public_key || !public_key_len || s_ssh_ext_corrupt ||
+        s_headers[KEYSTORE_CAT_SSH].count + s_ssh_ext_count >=
+            KEYSTORE_SSH_TOTAL_MAX)
+        return -1;
+
+    memset(s_stage_buf, 0, sizeof(s_stage_buf));
+    memcpy(s_stage_buf, name16, 16);
+    if (algorithm == KEYSTORE_SSH_ALG_P384) {
+        key_len = 96;
+        if (immurok_ssh_p384_generate(&s_stage_buf[112], &s_stage_buf[16]) != 0)
+            goto fail;
+    } else if (algorithm == KEYSTORE_SSH_ALG_ED25519) {
+        key_len = 32;
+        if (immurok_ssh_ed25519_generate(&s_stage_buf[48],
+                                          &s_stage_buf[16]) != 0)
+            goto fail;
+    } else {
+        goto fail;
+    }
+
+    new_idx = s_headers[KEYSTORE_CAT_SSH].count + s_ssh_ext_count;
+    if (algorithm == KEYSTORE_SSH_ALG_P384)
+        memcpy(public_key, &s_stage_buf[16], 96);
+    else
+        memcpy(public_key, &s_stage_buf[16], 32);
+    *public_key_len = key_len;
+
+    s_stage_cat = KEYSTORE_CAT_SSH;
+    s_stage_idx = 0xFF;
+    s_stage_is_ext = 1;
+    s_stage_algorithm = algorithm;
+    return new_idx;
+
+fail:
+    crypto_wipe(s_stage_buf, sizeof(s_stage_buf));
+    s_stage_cat = 0xFF;
+    s_stage_idx = 0xFF;
+    s_stage_is_ext = 0;
+    return -1;
+}
+
 int immurok_keystore_generate(const uint8_t *name16, uint8_t *pub64)
 {
     int new_idx = immurok_keystore_generate_stage(name16, pub64);
@@ -684,7 +1055,7 @@ uint8_t immurok_keystore_result_len(void)
 
 void immurok_keystore_set_result(const uint8_t *data, uint8_t len)
 {
-    if (len > 64) len = 64;
+    if (len > sizeof(s_result_buf)) len = sizeof(s_result_buf);
     if (data && data != s_result_buf)
         memcpy(s_result_buf, data, len);
     s_result_len = len;
@@ -722,6 +1093,12 @@ void immurok_keystore_reset(void)
         EEPROM_ERASE(addr, EEPROM_BLOCK_SIZE);
     }
 
+    for (uint8_t i = 0; i < KEYSTORE_SSH_EXT_MAX; i++) {
+        WWDG_SetCounter(0);
+        EEPROM_ERASE(SSH_EXT_BASE_ADDR + (uint32_t)i * SSH_EXT_PAGE_SIZE,
+                     SSH_EXT_PAGE_SIZE);
+    }
+
     // Clear SSH header in block 0 (read-modify-write to preserve security data)
     // 读改写全程关中断，理由同 save_header。
     uint32_t saved = __risc_v_disable_irq();
@@ -748,4 +1125,8 @@ void immurok_keystore_reset(void)
 
     s_stage_cat = 0xFF;
     s_stage_idx = 0xFF;
+    s_stage_is_ext = 0;
+    s_ssh_ext_count = 0;
+    s_ssh_ext_corrupt = 0;
+    crypto_wipe(s_stage_buf, sizeof(s_stage_buf));
 }

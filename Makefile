@@ -29,6 +29,47 @@ BLE_PATH = $(SDK_PATH)/BLE
 BUILD_DIR = build
 APP_DIR = APP
 PROFILE_DIR = Profile
+BEARSSL_DIR = third_party/bearssl
+MONOCYPHER_DIR = third_party/monocypher/src
+
+BEARSSL_SOURCES = \
+	$(BEARSSL_DIR)/src/ec/ec_keygen.c \
+	$(BEARSSL_DIR)/src/ec/ec_prime_i31.c \
+	$(BEARSSL_DIR)/src/ec/ec_pubkey.c \
+	$(BEARSSL_DIR)/src/ec/ec_secp256r1.c \
+	$(BEARSSL_DIR)/src/ec/ec_secp384r1.c \
+	$(BEARSSL_DIR)/src/ec/ec_secp521r1.c \
+	$(BEARSSL_DIR)/src/ec/ecdsa_i31_bits.c \
+	$(BEARSSL_DIR)/src/ec/ecdsa_i31_sign_raw.c \
+	$(BEARSSL_DIR)/src/codec/ccopy.c \
+	$(BEARSSL_DIR)/src/codec/dec64be.c \
+	$(BEARSSL_DIR)/src/codec/enc64be.c \
+	$(BEARSSL_DIR)/src/hash/sha2big.c \
+	$(BEARSSL_DIR)/src/mac/hmac.c \
+	$(BEARSSL_DIR)/src/rand/hmac_drbg.c \
+	$(BEARSSL_DIR)/src/int/i32_div32.c \
+	$(BEARSSL_DIR)/src/int/i31_add.c \
+	$(BEARSSL_DIR)/src/int/i31_bitlen.c \
+	$(BEARSSL_DIR)/src/int/i31_decmod.c \
+	$(BEARSSL_DIR)/src/int/i31_decode.c \
+	$(BEARSSL_DIR)/src/int/i31_decred.c \
+	$(BEARSSL_DIR)/src/int/i31_encode.c \
+	$(BEARSSL_DIR)/src/int/i31_fmont.c \
+	$(BEARSSL_DIR)/src/int/i31_iszero.c \
+	$(BEARSSL_DIR)/src/int/i31_moddiv.c \
+	$(BEARSSL_DIR)/src/int/i31_modpow.c \
+	$(BEARSSL_DIR)/src/int/i31_modpow2.c \
+	$(BEARSSL_DIR)/src/int/i31_montmul.c \
+	$(BEARSSL_DIR)/src/int/i31_mulacc.c \
+	$(BEARSSL_DIR)/src/int/i31_muladd.c \
+	$(BEARSSL_DIR)/src/int/i31_ninv31.c \
+	$(BEARSSL_DIR)/src/int/i31_reduce.c \
+	$(BEARSSL_DIR)/src/int/i31_rshift.c \
+	$(BEARSSL_DIR)/src/int/i31_sub.c \
+	$(BEARSSL_DIR)/src/int/i31_tmont.c
+
+MONOCYPHER_SOURCES = \
+	$(MONOCYPHER_DIR)/monocypher.c
 
 # Source files (pure SDK HID_Keyboard)
 C_SOURCES = \
@@ -47,10 +88,14 @@ C_SOURCES = \
 	$(APP_DIR)/immurok_snv.c \
 	$(APP_DIR)/immurok_rng.c \
 	$(APP_DIR)/immurok_entropy.c \
+	$(APP_DIR)/immurok_crypto_stack.c \
+	$(APP_DIR)/immurok_ssh_crypto.c \
 	$(APP_DIR)/totp_core.c \
 	LIB/sha1.c \
 	LIB/sha256.c \
 	LIB/aes128.c \
+	$(BEARSSL_SOURCES) \
+	$(MONOCYPHER_SOURCES) \
 	$(APP_DIR)/immurok_ecc_fast.c \
 	$(PROFILE_DIR)/hidkbdservice.c \
 	$(PROFILE_DIR)/hiddev.c \
@@ -87,6 +132,8 @@ ASM_SOURCES = \
 	$(BLE_PATH)/LIB/ble_task_scheduler.S
 endif
 
+ASM_SOURCES += Startup/crypto_stack.S
+
 # Include paths
 C_INCLUDES = \
 	-I$(BLE_PATH)/HAL/include \
@@ -95,6 +142,10 @@ C_INCLUDES = \
 	-I$(PROFILE_DIR)/include \
 	-I$(SRC_PATH)/StdPeriphDriver/inc \
 	-I$(SRC_PATH)/RVMSIS \
+	-I$(BEARSSL_DIR)/inc \
+	-I$(BEARSSL_DIR)/src \
+	-I$(MONOCYPHER_DIR) \
+	-I$(MONOCYPHER_DIR)/optional \
 	-ILIB
 
 # Hardware version (default: latest = 6)
@@ -129,6 +180,7 @@ endif
 # Common defines
 C_DEFS_COMMON = \
 	-DFW_BUILD_NUMBER=$(BUILD_NUMBER) \
+	-DBR_MAX_EC_SIZE=384 \
 	$(FW_VARIANT_DEFINE) \
 	-DHARDWARE_VER$(HW_VER) \
 	-DCH592 \
@@ -189,6 +241,10 @@ MCU_FLAGS = -march=rv32imac_zicsr -mabi=ilp32 -msmall-data-limit=8
 CFLAGS = $(MCU_FLAGS) $(C_DEFS) $(C_INCLUDES)
 CFLAGS += -std=gnu99 -Os -ffunction-sections -fdata-sections -fno-common
 CFLAGS += -Wall -Wno-unused-function
+ifdef LTO
+CFLAGS += -flto -msave-restore
+LDFLAGS += -flto
+endif
 
 # 测试专用注入点。正常构建和 ota/build-ota.sh 一概不传 TEST_DEFS（build-ota.sh 发现
 # 带了会拒绝打包：查环境变量、下面的 .build_flags、以及 map 里的测试符号），
@@ -229,15 +285,22 @@ vpath %.c $(sort $(dir $(C_SOURCES)))
 OBJECTS += $(addprefix $(BUILD_DIR)/,$(notdir $(ASM_SOURCES:.S=.o)))
 vpath %.S $(sort $(dir $(ASM_SOURCES)))
 
+# OTA release LTO is only a size optimization after removing the duplicate
+# Ed25519 SHA-512 implementation. Keep the inspected ECC and stack-path objects
+# outside LTO so linker placement and verifier-visible symbols remain intact.
+
 # immurok_ecc_fast.c（内含 micro-ecc）有一段热点代码会在运行时拷进 RAM 执行，段内不能直接
 # 调用段外的函数。-Os 默认会把清零 / 拷贝循环换成对 libc 里 memset / memcpy 的调用
 # （uECC_vli_clear 就中过），所以对这个文件关掉。关了之后是否真的自包含，由下面的
 # verify.py 每次构建后检查。
-$(BUILD_DIR)/immurok_ecc_fast.o: CFLAGS += -fno-tree-loop-distribute-patterns
+$(BUILD_DIR)/immurok_ecc_fast.o: CFLAGS += -fno-tree-loop-distribute-patterns -fno-lto -mno-save-restore
+$(BUILD_DIR)/immurok_security.o: CFLAGS += -fno-lto
+$(BUILD_DIR)/immurok_keystore.o: CFLAGS += -fno-lto
+$(BUILD_DIR)/immurokservice.o: CFLAGS += -fno-lto
 
 # Track build flags — auto-clean when flags change
 BUILD_FLAGS_FILE = $(BUILD_DIR)/.build_flags
-CURRENT_FLAGS = $(BUILD_MODE) HW_VER=$(HW_VER) FW=$(FW_VERSION) TEST_DEFS=$(TEST_DEFS)
+CURRENT_FLAGS = $(BUILD_MODE) HW_VER=$(HW_VER) FW=$(FW_VERSION) TEST_DEFS=$(TEST_DEFS) LTO=$(LTO)
 $(shell mkdir -p $(BUILD_DIR))
 $(shell if [ ! -f $(BUILD_FLAGS_FILE) ] || [ "$$(cat $(BUILD_FLAGS_FILE))" != "$(CURRENT_FLAGS)" ]; then \
 	rm -f $(BUILD_DIR)/*.o; \
@@ -321,7 +384,7 @@ ota:
 	@echo "Flash layout: 0x1000 - 0x37000 (216KB max)"
 
 ota-release:
-	@$(MAKE) OTA=1 RELEASE=1 HW_VER=$(HW_VER) clean all
+	@$(MAKE) OTA=1 RELEASE=1 LTO=1 HW_VER=$(HW_VER) clean all
 	@echo ""
 	@echo "=== OTA V1 Release Build Complete ==="
 
