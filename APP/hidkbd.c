@@ -29,6 +29,7 @@
 #include "pair_policy.h"
 #include "immurok_scratch.h"
 #include "immurok_keystore.h"
+#include "immurok_ssh_crypto.h"
 #include "slot_meta.h"
 #include "immurok_snv.h"
 #include "immurok_log.h"
@@ -783,6 +784,32 @@ static uint16_t s_led_off_ticks = LED_BLINK_TICKS;  // off duration
 // Defined here (not with other long-op state below) because the LED task's
 // KEYSTORE_COMMIT_EVT handler clears it after the deferred flash commit.
 static volatile uint8_t s_long_op_busy = 0;
+static uint8_t s_ssh_ed_stream_active = 0;
+static uint8_t s_ssh_ed_stream_idx = 0;
+static uint8_t s_ssh_ed_stream_phase = 0;
+static uint32_t s_ssh_ed_stream_offset = 0;
+static uint32_t s_ssh_ed_stream_first_len = 0;
+
+static void ssh_wipe(void *data, size_t len)
+{
+    volatile uint8_t *p = (volatile uint8_t *)data;
+    while(len--)
+        *p++ = 0;
+}
+
+static void ssh_ed_stream_abort(void)
+{
+    if (!s_ssh_ed_stream_active)
+        return;
+    immurok_ssh_crypto_abort();
+    memset(immurok_keystore_result_buf(), 0, 96);
+    immurok_keystore_set_result(NULL, 0);
+    s_ssh_ed_stream_active = 0;
+    s_ssh_ed_stream_phase = 0;
+    s_ssh_ed_stream_offset = 0;
+    s_ssh_ed_stream_first_len = 0;
+    tmos_stop_task(hidEmuTaskId, FP_POWER_OFF_EVT);
+}
 
 // FP search/auth visual indicator: green normally, yellow (R+G) when battery
 // is below LOW_BATT_PCT — gives the user a visible "charge me" hint on every
@@ -1242,15 +1269,18 @@ static uint16_t LED_ProcessEvent(uint8_t task_id, uint16_t events)
         // Deferred SSH keystore commit — runs in fresh TMOS context so the
         // ECC call stack from KEY_GENERATE is fully unwound before any
         // EEPROM_ERASE/WRITE. See note on KEYSTORE_COMMIT_EVT define above.
-        // Gate on (pending_cmd == KEY_GENERATE && busy): only the EXEC
+        // Gate on generate command + busy: only the EXEC
         // handler's stage path schedules this event, and disconnect
         // cleanup clears both flags + the timer, so this is a robust
         // "stage done, awaiting commit" signal.
-        if(s_pending_cmd == IMMUROK_CMD_KEY_GENERATE && s_long_op_busy) {
+        if((s_pending_cmd == IMMUROK_CMD_KEY_GENERATE ||
+            s_pending_cmd == IMMUROK_CMD_KEY_GENERATE_EXT) && s_long_op_busy) {
             uint8_t new_idx = s_pending_payload[17];
             int ret = immurok_keystore_commit(KEYSTORE_CAT_SSH, 0xFF);
             if(ret == 0) {
-                uint8_t rsp3[3] = { IMMUROK_RSP_OK, 64, new_idx };
+                uint8_t pub_len = (s_pending_cmd == IMMUROK_CMD_KEY_GENERATE_EXT)
+                    ? s_pending_payload[18] : 64;
+                uint8_t rsp3[3] = { IMMUROK_RSP_OK, pub_len, new_idx };
                 PRINT_V("KEY_GENERATE commit done: idx=%d\n", new_idx);
                 ImmurokService_SendResponse(rsp3, 3);
             } else {
@@ -2249,6 +2279,8 @@ static void long_op_reject(immurok_ecdh_state_t st)
     {
         uint8_t rspErr[1] = { 0xE1 };
         ImmurokService_SendResponse(rspErr, 1);
+        if(s_pending_cmd == IMMUROK_CMD_KEY_SIGN_EXT)
+            immurok_ssh_crypto_abort();
         s_pending_cmd = 0;
     }
     s_long_op_param_requested = 0;
@@ -3988,6 +4020,7 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
                         break;
                     }
                     case IMMUROK_CMD_KEY_SIGN:
+                    case IMMUROK_CMD_KEY_SIGN_EXT:
                     {
                         // Notify App: fingerprint approved, now signing
                         uint8_t fpApproved[1] = { 0x10 };  // FP_APPROVED
@@ -3998,17 +4031,18 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
                         // 320 ticks = 200ms — matches LED_FLASH_TICKS so the
                         // green "match OK" flash finishes before the blue
                         // "computing" blink starts in the EXEC handler.
-                        s_pending_cmd = IMMUROK_CMD_KEY_SIGN;  // restore (cleared above)
+                        s_pending_cmd = cmd;  // restore (cleared above)
                         s_long_op_busy = 1;  // Lock out duplicate FP matches
                         tmos_start_task(hidEmuTaskId, FP_GATE_EXEC_EVT, 320);
                         break;
                     }
                     case IMMUROK_CMD_KEY_GENERATE:
+                    case IMMUROK_CMD_KEY_GENERATE_EXT:
                     {
                         // Defer keygen to TMOS event (~2s ECC computation)
                         uint8_t fpApproved[1] = { 0x10 };
                         ImmurokService_SendResponse(fpApproved, 1);
-                        s_pending_cmd = IMMUROK_CMD_KEY_GENERATE;  // restore
+                        s_pending_cmd = cmd;  // restore
                         s_long_op_busy = 1;  // Lock out duplicate FP matches
                         tmos_start_task(hidEmuTaskId, FP_GATE_EXEC_EVT, 320);  // 200ms
                         break;
@@ -4894,6 +4928,14 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
 
     if(events & FP_POWER_OFF_EVT)
     {
+        if(s_ssh_ed_stream_active) {
+            uint8_t rspErr[1] = { SEC_ERR_INTERNAL };
+            ssh_ed_stream_abort();
+            s_long_op_busy = 0;
+            s_pending_cmd = 0;
+            ImmurokService_SendResponse(rspErr, 1);
+            return (events ^ FP_POWER_OFF_EVT);
+        }
         // OTA inactivity watchdog: this slot is repurposed during OTA mode
         // since FP is powered off and the FP idle path is dormant. If the
         // client (ota-update.py) was killed mid-session and the daemon never
@@ -5107,7 +5149,9 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
             immurok_ecdh_state_t long_ecc_st = immurok_security_get_ecdh_state();
             uint8_t is_long_ecc =
                 (s_pending_cmd == IMMUROK_CMD_KEY_SIGN)
-                || (s_pending_cmd == IMMUROK_CMD_KEY_GENERATE)   // 同样是一次标量乘，原来漏了
+                || (s_pending_cmd == IMMUROK_CMD_KEY_SIGN_EXT)
+                || (s_pending_cmd == IMMUROK_CMD_KEY_GENERATE)
+                || (s_pending_cmd == IMMUROK_CMD_KEY_GENERATE_EXT)
                 || (long_ecc_st == ECDH_STATE_MAKE_KEY)
                 || (long_ecc_st == ECDH_STATE_SHARED_SECRET);
             if(is_long_ecc
@@ -5311,6 +5355,59 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
                     ImmurokService_SendResponse(rspBuf, 1);
                 }
             }
+            else if(s_pending_cmd == IMMUROK_CMD_KEY_SIGN_EXT)
+            {
+                uint8_t kidx = s_pending_payload[0];
+                uint8_t algorithm = s_pending_payload[1];
+                uint8_t rspBuf[2];
+                int sign_ret = -1;
+
+                if(algorithm == KEYSTORE_SSH_ALG_P384) {
+                    uint8_t private_key[48];
+                    if(immurok_keystore_read(KEYSTORE_CAT_SSH, kidx, 112,
+                                             private_key, sizeof(private_key)) == 0) {
+                        sign_ret = immurok_ssh_p384_sign(
+                            private_key, &s_pending_payload[3],
+                            immurok_keystore_result_buf());
+                    }
+                    ssh_wipe(private_key, sizeof(private_key));
+                    if(sign_ret == 0) {
+                        immurok_keystore_set_result(immurok_keystore_result_buf(), 96);
+                        rspBuf[0] = IMMUROK_RSP_OK;
+                        rspBuf[1] = 96;
+                        ImmurokService_SendResponse(rspBuf, 2);
+                    } else {
+                        memset(immurok_keystore_result_buf(), 0, 96);
+                        immurok_keystore_set_result(NULL, 0);
+                        rspBuf[0] = SEC_ERR_INTERNAL;
+                        ImmurokService_SendResponse(rspBuf, 1);
+                    }
+                } else {
+                    uint8_t seed[32];
+                    if(immurok_keystore_read(KEYSTORE_CAT_SSH, kidx, 48,
+                                             seed, sizeof(seed)) == 0) {
+                        sign_ret = immurok_ssh_ed25519_sign_start(seed);
+                    }
+                    ssh_wipe(seed, sizeof(seed));
+                    if(sign_ret == 0) {
+                        s_ssh_ed_stream_active = 1;
+                        s_ssh_ed_stream_idx = kidx;
+                        s_ssh_ed_stream_phase = 1;
+                        s_ssh_ed_stream_offset = 0;
+                        s_ssh_ed_stream_first_len = 0;
+                        s_pending_cmd = 0;
+                        s_long_op_busy = 0;
+                        rspBuf[0] = IMMUROK_RSP_STREAM_READY;
+                        ImmurokService_SendResponse(rspBuf, 1);
+                        tmos_start_task(hidEmuTaskId, FP_POWER_OFF_EVT,
+                                        MS1_TO_SYSTEM_TIME(30000));
+                        return (events ^ OTA_FLASH_ERASE_EVT);
+                    }
+                    immurok_ssh_crypto_abort();
+                    rspBuf[0] = SEC_ERR_INTERNAL;
+                    ImmurokService_SendResponse(rspBuf, 1);
+                }
+            }
             else if(s_pending_cmd == IMMUROK_CMD_KEY_GENERATE)
             {
                 uint8_t *name = &s_pending_payload[1];  // skip cat byte
@@ -5340,6 +5437,25 @@ uint16_t HidEmu_ProcessEvent(uint8_t task_id, uint16_t events)
                     PRINT("KEY_GENERATE stage failed\n");
                     ImmurokService_SendResponse(rspErr, 1);
                 }
+            }
+            else if(s_pending_cmd == IMMUROK_CMD_KEY_GENERATE_EXT)
+            {
+                uint8_t public_key_len = 0;
+                int new_idx = immurok_keystore_generate_ext_stage(
+                    s_pending_payload[0], &s_pending_payload[1],
+                    immurok_keystore_result_buf(), &public_key_len);
+                if(new_idx >= 0 && public_key_len <= 96) {
+                    immurok_keystore_set_result(immurok_keystore_result_buf(),
+                                                public_key_len);
+                    s_pending_payload[17] = (uint8_t)new_idx;
+                    s_pending_payload[18] = public_key_len;
+                    tmos_start_task(s_led_task_id, KEYSTORE_COMMIT_EVT, 320);
+                    return (events ^ OTA_FLASH_ERASE_EVT);
+                }
+                memset(immurok_keystore_result_buf(), 0, 96);
+                immurok_keystore_set_result(NULL, 0);
+                uint8_t rspErr[1] = { SEC_ERR_INTERNAL };
+                ImmurokService_SendResponse(rspErr, 1);
             }
             s_pending_cmd = 0;
             s_long_op_busy = 0;
@@ -5789,6 +5905,7 @@ static void hidEmuStateCB(gapRole_States_t newState, gapRoleEvent_t *pEvent)
             }
             else if(pEvent->gap.opcode == GAP_LINK_TERMINATED_EVENT)
             {
+                ssh_ed_stream_abort();
                 s_ble_connected = 0;
                 s_app_connected = 0;
                 s_touch_reset = 0;
@@ -6255,8 +6372,14 @@ static void HidEmu_ImmurokCommandCB(uint16_t connHandle, uint8_t *pData, uint8_t
 
     PRINT("immurok CMD: 0x%02X, len=%d\n", cmd, payloadLen);
 
-    // Reject all immurok commands during OTA or long ECC operation
-    if(s_ota_active || s_long_op_busy) {
+    // During Ed25519 signing, accept only the bound stream commands and gate
+    // cancellation; all other GATT traffic stays excluded until completion.
+    uint8_t ed_stream_command =
+        s_ssh_ed_stream_active &&
+        (cmd == IMMUROK_CMD_KEY_SIGN_DATA || cmd == IMMUROK_CMD_GATE_CANCEL);
+    if(s_ota_active ||
+       (s_long_op_busy && !ed_stream_command) ||
+       (s_ssh_ed_stream_active && !ed_stream_command)) {
         PRINT("  Rejected (%s)\n", s_ota_active ? "OTA" : "ECC busy");
         rspBuf[0] = IMMUROK_RSP_BUSY;
         ImmurokService_SendResponse(rspBuf, rspLen);
@@ -6367,9 +6490,11 @@ static void HidEmu_ImmurokCommandCB(uint16_t connHandle, uint8_t *pData, uint8_t
                 }
                 break;
             case IMMUROK_CMD_KEY_WRITE:
+            case IMMUROK_CMD_KEY_WRITE_EXT:
             case IMMUROK_CMD_KEY_COMMIT:
             case IMMUROK_CMD_KEY_DELETE:
             case IMMUROK_CMD_KEY_GENERATE:
+            case IMMUROK_CMD_KEY_GENERATE_EXT:
                 PRINT("  Rejected (low batt %d%%): cmd=0x%02X\n", batt_lvl, cmd);
                 rspBuf[0] = SEC_ERR_LOW_BATTERY;
                 ImmurokService_SendResponse(rspBuf, 1);
@@ -7127,8 +7252,20 @@ static void HidEmu_ImmurokCommandCB(uint16_t connHandle, uint8_t *pData, uint8_t
             uint16_t readable_size = 0;
             switch(cat) {
             case KEYSTORE_CAT_SSH:
-                readable_size = 80;                      // name[16] + pubkey[64], hide privkey
+            {
+                int algorithm = immurok_keystore_ssh_algorithm(idx);
+                if(algorithm == KEYSTORE_SSH_ALG_P256)
+                    readable_size = 80;
+                else if(algorithm == KEYSTORE_SSH_ALG_P384)
+                    readable_size = 112;
+                else if(algorithm == KEYSTORE_SSH_ALG_ED25519)
+                    readable_size = 48;
+                else {
+                    rspBuf[0] = IMMUROK_RSP_INVALID_PARAM;
+                    break;
+                }
                 break;
+            }
             case KEYSTORE_CAT_OTP:
                 readable_size = 60;                      // name[30] + service[30], hide secret
                 break;
@@ -7187,6 +7324,23 @@ static void HidEmu_ImmurokCommandCB(uint16_t connHandle, uint8_t *pData, uint8_t
         }
         break;
 
+    case IMMUROK_CMD_KEY_INFO:
+        if(payloadLen < 1) {
+            rspBuf[0] = IMMUROK_RSP_INVALID_PARAM;
+            break;
+        }
+        {
+            int algorithm = immurok_keystore_ssh_algorithm(pData[2]);
+            if(algorithm < 0) {
+                rspBuf[0] = IMMUROK_RSP_INVALID_PARAM;
+            } else {
+                rspBuf[0] = IMMUROK_RSP_OK;
+                rspBuf[1] = (uint8_t)algorithm;
+                rspLen = 2;
+            }
+        }
+        break;
+
     case IMMUROK_CMD_KEY_WRITE:
         // Payload: [cat:1B][idx:1B][off:1B][data...<=59B]
         if(payloadLen < 3) {
@@ -7204,6 +7358,22 @@ static void HidEmu_ImmurokCommandCB(uint16_t connHandle, uint8_t *pData, uint8_t
             } else {
                 rspBuf[0] = IMMUROK_RSP_INVALID_PARAM;
             }
+        }
+        break;
+
+    case IMMUROK_CMD_KEY_WRITE_EXT:
+        if(payloadLen < 3) {
+            rspBuf[0] = IMMUROK_RSP_INVALID_PARAM;
+            break;
+        }
+        {
+            uint8_t idx = pData[2];
+            uint8_t algorithm = pData[3];
+            uint8_t off = pData[4];
+            uint8_t data_len = payloadLen - 3;
+            rspBuf[0] = (immurok_keystore_stage_ext(idx, algorithm, off,
+                                                    &pData[5], data_len) == 0)
+                ? IMMUROK_RSP_OK : IMMUROK_RSP_INVALID_PARAM;
         }
         break;
 
@@ -7350,6 +7520,126 @@ static void HidEmu_ImmurokCommandCB(uint16_t connHandle, uint8_t *pData, uint8_t
         }
         break;
 
+    case IMMUROK_CMD_KEY_SIGN_EXT:
+        if((payloadLen != 51 && payloadLen != 3) || s_pending_cmd != 0 ||
+           s_long_op_busy) {
+            rspBuf[0] = (s_pending_cmd != 0 || s_long_op_busy)
+                ? IMMUROK_RSP_BUSY : IMMUROK_RSP_INVALID_PARAM;
+            break;
+        }
+        {
+            uint8_t idx = pData[2];
+            uint8_t algorithm = pData[3];
+            uint8_t operation = pData[4];
+            if((algorithm == KEYSTORE_SSH_ALG_P384 &&
+                (operation != 0 || payloadLen != 51)) ||
+               (algorithm == KEYSTORE_SSH_ALG_ED25519 &&
+                (operation != 1 || payloadLen != 3)) ||
+               (algorithm != KEYSTORE_SSH_ALG_P384 &&
+                algorithm != KEYSTORE_SSH_ALG_ED25519) ||
+               immurok_keystore_ssh_algorithm(idx) != algorithm) {
+                rspBuf[0] = IMMUROK_RSP_INVALID_PARAM;
+                break;
+            }
+
+            s_pending_cmd = IMMUROK_CMD_KEY_SIGN_EXT;
+            s_pending_cmd_start = TMOS_GetSystemClock();
+            s_pending_payload[0] = idx;
+            s_pending_payload[1] = algorithm;
+            s_pending_payload[2] = operation;
+            if(algorithm == KEYSTORE_SSH_ALG_P384)
+                memcpy(&s_pending_payload[3], &pData[5], 48);
+            s_pending_payload_len = (algorithm == KEYSTORE_SSH_ALG_P384) ? 51 : 3;
+
+            if(fp_gate_needed(FP_CAT_KEYSTORE) &&
+               fp_gate_needed(FP_CAT_AUTH)) {
+                fp_gate_enter();
+                rspBuf[0] = IMMUROK_RSP_WAIT_FP;
+            } else {
+                if(!s_latency_accepted)
+                    param_update_kick();
+                uint8_t fpApproved[1] = { 0x10 };
+                ImmurokService_SendResponse(fpApproved, 1);
+                s_long_op_busy = 1;
+                tmos_start_task(hidEmuTaskId, FP_GATE_EXEC_EVT, 128);
+                return;
+            }
+        }
+        break;
+
+    case IMMUROK_CMD_KEY_SIGN_DATA:
+        if(!s_ssh_ed_stream_active || payloadLen < 5) {
+            rspBuf[0] = IMMUROK_RSP_INVALID_PARAM;
+            break;
+        }
+        {
+            uint8_t phase = pData[2];
+            uint32_t offset = (uint32_t)pData[3]
+                            | ((uint32_t)pData[4] << 8)
+                            | ((uint32_t)pData[5] << 16)
+                            | ((uint32_t)pData[6] << 24);
+            uint8_t data_len = payloadLen - 5;
+            int stream_ret = -1;
+
+            if(phase == 1 || phase == 3) {
+                if(phase == s_ssh_ed_stream_phase &&
+                   offset == s_ssh_ed_stream_offset &&
+                   data_len > 0 && data_len <= 50 &&
+                   offset <= 65536 && data_len <= 65536 - offset) {
+                    stream_ret = immurok_ssh_ed25519_sign_update(&pData[7], data_len);
+                    if(stream_ret == 0) {
+                        s_ssh_ed_stream_offset += data_len;
+                        if(phase == 3 && s_ssh_ed_stream_offset > s_ssh_ed_stream_first_len)
+                            stream_ret = -1;
+                    }
+                }
+            } else if(phase == 2 && s_ssh_ed_stream_phase == 1 &&
+                      payloadLen == 5 && offset == s_ssh_ed_stream_offset) {
+                uint8_t public_key[32];
+                if(s_ssh_ed_stream_offset <= 65536 &&
+                   immurok_keystore_read(KEYSTORE_CAT_SSH, s_ssh_ed_stream_idx,
+                                         16, public_key, sizeof(public_key)) == 0) {
+                    stream_ret = immurok_ssh_ed25519_sign_finish_first(public_key);
+                }
+                ssh_wipe(public_key, sizeof(public_key));
+                if(stream_ret == 0) {
+                    s_ssh_ed_stream_first_len = s_ssh_ed_stream_offset;
+                    s_ssh_ed_stream_phase = 3;
+                    s_ssh_ed_stream_offset = 0;
+                }
+            } else if(phase == 4 && s_ssh_ed_stream_phase == 3 &&
+                      payloadLen == 5 &&
+                      offset == s_ssh_ed_stream_first_len &&
+                      s_ssh_ed_stream_offset == s_ssh_ed_stream_first_len) {
+                stream_ret = immurok_ssh_ed25519_sign_finish_second(
+                    immurok_keystore_result_buf());
+                if(stream_ret == 0) {
+                    immurok_keystore_set_result(immurok_keystore_result_buf(), 64);
+                    s_ssh_ed_stream_active = 0;
+                    s_ssh_ed_stream_phase = 0;
+                    s_ssh_ed_stream_offset = 0;
+                    s_ssh_ed_stream_first_len = 0;
+                    tmos_stop_task(hidEmuTaskId, FP_POWER_OFF_EVT);
+                    rspBuf[0] = IMMUROK_RSP_OK;
+                    rspBuf[1] = 64;
+                    ImmurokService_SendResponse(rspBuf, 2);
+                    return;
+                }
+            }
+
+            if(stream_ret != 0) {
+                ssh_ed_stream_abort();
+                rspBuf[0] = IMMUROK_RSP_INVALID_PARAM;
+                ImmurokService_SendResponse(rspBuf, 1);
+                return;
+            }
+            rspBuf[0] = IMMUROK_RSP_OK;
+            ImmurokService_SendResponse(rspBuf, 1);
+            tmos_start_task(hidEmuTaskId, FP_POWER_OFF_EVT,
+                            MS1_TO_SYSTEM_TIME(30000));
+            return;
+        }
+
     case IMMUROK_CMD_KEY_GETPUB:
         // Payload: [cat:1B(0)][idx:1B]
         if(payloadLen < 2) {
@@ -7399,6 +7689,33 @@ static void HidEmu_ImmurokCommandCB(uint16_t connHandle, uint8_t *pData, uint8_t
                 tmos_set_event(hidEmuTaskId, FP_GATE_EXEC_EVT);
                 return;  // Response sent from TMOS event handler
             }
+        }
+        break;
+
+    case IMMUROK_CMD_KEY_GENERATE_EXT:
+        if(payloadLen != 17 || s_pending_cmd != 0 || s_long_op_busy) {
+            rspBuf[0] = (s_pending_cmd != 0 || s_long_op_busy)
+                ? IMMUROK_RSP_BUSY : IMMUROK_RSP_INVALID_PARAM;
+            break;
+        }
+        if(pData[2] != KEYSTORE_SSH_ALG_P384 &&
+           pData[2] != KEYSTORE_SSH_ALG_ED25519) {
+            rspBuf[0] = IMMUROK_RSP_INVALID_PARAM;
+            break;
+        }
+        s_pending_cmd = IMMUROK_CMD_KEY_GENERATE_EXT;
+        s_pending_cmd_start = TMOS_GetSystemClock();
+        memcpy(s_pending_payload, &pData[2], 17);
+        s_pending_payload_len = 17;
+        if(fp_gate_needed(FP_CAT_KEYSTORE)) {
+            fp_gate_enter();
+            rspBuf[0] = IMMUROK_RSP_WAIT_FP;
+        } else {
+            if(!s_latency_accepted)
+                param_update_kick();
+            s_long_op_busy = 1;
+            tmos_set_event(hidEmuTaskId, FP_GATE_EXEC_EVT);
+            return;
         }
         break;
 
@@ -7502,12 +7819,17 @@ static void HidEmu_ImmurokCommandCB(uint16_t connHandle, uint8_t *pData, uint8_t
             // blink with a solid 1s red and leaves the LED dark through the
             // first capture (root cause of "验证后闪红 + 第1次无绿闪").
             uint8_t had_gate = (s_pending_cmd != 0
+                                || s_ssh_ed_stream_active
                                 || immurok_security_has_pending_auth()
                                 || s_gate_preheat);
             if(s_pending_cmd != 0) {
                 PRINT("  Clearing pending cmd 0x%02X\n", s_pending_cmd);
                 s_pending_cmd = 0;
                 s_pending_payload_len = 0;
+            }
+            if(s_ssh_ed_stream_active) {
+                ssh_ed_stream_abort();
+                s_long_op_busy = 0;
             }
             if(immurok_security_has_pending_auth()) {
                 immurok_security_auth_cancel();

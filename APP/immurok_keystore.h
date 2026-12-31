@@ -21,8 +21,14 @@
 
 // Max entries per category
 #define KEYSTORE_SSH_MAX    32
+#define KEYSTORE_SSH_EXT_MAX 12
+#define KEYSTORE_SSH_TOTAL_MAX (KEYSTORE_SSH_MAX + KEYSTORE_SSH_EXT_MAX)
 #define KEYSTORE_OTP_MAX    128
 #define KEYSTORE_API_MAX    50
+
+#define KEYSTORE_SSH_ALG_P256     0
+#define KEYSTORE_SSH_ALG_P384     1
+#define KEYSTORE_SSH_ALG_ED25519  2
 
 // Entry sizes
 #define KEYSTORE_SSH_ENTRY_SIZE  112  // 16B name + 64B pubkey_LE + 32B privkey
@@ -114,6 +120,13 @@ int immurok_keystore_stage(uint8_t cat, uint8_t idx, uint8_t offset,
                            const uint8_t *data, uint8_t len);
 
 /**
+ * Stage an extended SSH key record (P-384 or Ed25519).
+ * Record data is name[16] || public key || private scalar/seed.
+ */
+int immurok_keystore_stage_ext(uint8_t idx, uint8_t algorithm, uint8_t offset,
+                               const uint8_t *data, uint8_t len);
+
+/**
  * Commit staged data to DataFlash
  * Call after all KEY_WRITE fragments are received
  * @param cat Category
@@ -172,6 +185,13 @@ int immurok_keystore_generate(const uint8_t *name16, uint8_t *pub64);
  * @return New entry index on success, -1 on error
  */
 int immurok_keystore_generate_stage(const uint8_t *name16, uint8_t *pub64);
+int immurok_keystore_generate_ext_stage(uint8_t algorithm,
+                                         const uint8_t *name16,
+                                         uint8_t *public_key,
+                                         uint8_t *public_key_len);
+
+/* Return the SSH algorithm for a logical key index, or -1 if invalid. */
+int immurok_keystore_ssh_algorithm(uint8_t idx);
 
 /**
  * Compute TOTP (RFC 6238) for an OTP entry on-device

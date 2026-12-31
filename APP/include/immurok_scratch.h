@@ -50,6 +50,10 @@ extern uint8_t immurok_keystore_work_buf[4096];
 #define SCRATCH_OTP_OFF     64
 #define SCRATCH_OTP_LEN     1024
 #define SCRATCH_TOTAL       1088
+/* SHA-256 context + message schedule (360B), used synchronously outside
+ * keystore block updates and ECC scalar multiplication. */
+#define SCRATCH_SHA256_OFF  SCRATCH_TOTAL
+#define SCRATCH_SHA256_LEN  360
 
 #define SCRATCH_AT(off)  (&immurok_keystore_work_buf[(off)])
 

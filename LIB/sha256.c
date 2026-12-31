@@ -4,7 +4,22 @@
  */
 
 #include "sha256.h"
+#include "immurok_scratch.h"
 #include <string.h>
+
+#ifdef IMMUROK_HOST_TEST
+static sha256_ctx_t s_host_scratch_ctx;
+static uint32_t s_host_schedule[64];
+#define SHA256_SCRATCH_CTX (&s_host_scratch_ctx)
+#define SHA256_SCHEDULE    s_host_schedule
+#else
+_Static_assert(SCRATCH_SHA256_LEN >= sizeof(sha256_ctx_t) + 64u * sizeof(uint32_t),
+               "SHA-256 scratch region is too small");
+_Static_assert(SCRATCH_SHA256_OFF + SCRATCH_SHA256_LEN <= 4096u,
+               "SHA-256 scratch region exceeds work buffer");
+#define SHA256_SCRATCH_CTX ((sha256_ctx_t *)SCRATCH_AT(SCRATCH_SHA256_OFF))
+#define SHA256_SCHEDULE    ((uint32_t *)(SCRATCH_AT(SCRATCH_SHA256_OFF) + sizeof(sha256_ctx_t)))
+#endif
 
 // SHA-256 constants (first 32 bits of fractional parts of cube roots of first 64 primes)
 static const uint32_t K[64] = {
@@ -46,7 +61,7 @@ static const uint32_t H0[8] = {
 // Process a single 512-bit block
 static void sha256_transform(sha256_ctx_t *ctx, const uint8_t *block)
 {
-    static uint32_t W[64];  // 256B → BSS (stack only 512B, can't afford on stack)
+    uint32_t *W = SHA256_SCHEDULE;
     uint32_t a, b, c, d, e, f, g, h;
     uint32_t t1, t2;
     int i;
@@ -97,7 +112,10 @@ static void sha256_transform(sha256_ctx_t *ctx, const uint8_t *block)
     ctx->state[7] += h;
 }
 
-sha256_ctx_t sha256_scratch_ctx;
+sha256_ctx_t *sha256_scratch_ctx(void)
+{
+    return SHA256_SCRATCH_CTX;
+}
 
 void sha256_init(sha256_ctx_t *ctx)
 {
@@ -195,7 +213,7 @@ void hmac_sha256(const uint8_t *key, size_t key_len,
                         const uint8_t *data, size_t data_len,
                         uint8_t *out)
 {
-    sha256_ctx_t *ctx = &sha256_scratch_ctx;  // 104B 共享 BSS 上下文，见 sha256.h
+    sha256_ctx_t *ctx = sha256_scratch_ctx();
     static uint8_t k_pad[SHA256_BLOCK_SIZE];  // 64B → BSS (called from BLE callback, 512B stack)
     static uint8_t tk[SHA256_DIGEST_SIZE];    // 32B → BSS
 

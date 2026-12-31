@@ -13,7 +13,7 @@ static uint8_t  s_seeded;
 /* pool = SHA256(tag || pool || extra) */
 static void pool_absorb(uint8_t tag, const uint8_t *extra, unsigned len)
 {
-    sha256_ctx_t *ctx = &sha256_scratch_ctx;
+    sha256_ctx_t *ctx = sha256_scratch_ctx();
     sha256_init(ctx);
     sha256_update(ctx, &tag, 1);
     sha256_update(ctx, s_pool, sizeof s_pool);
@@ -33,7 +33,7 @@ int immurok_rng_fill(uint8_t *dest, unsigned size)
 
     uint8_t blk[SHA256_DIGEST_SIZE];   /* 32B 栈：fill 在 uECC 内部是叶函数 */
     while (size) {
-        sha256_ctx_t *ctx = &sha256_scratch_ctx;
+        sha256_ctx_t *ctx = sha256_scratch_ctx();
         uint8_t tag = 0x01;
         sha256_init(ctx);
         sha256_update(ctx, &tag, 1);

@@ -97,10 +97,16 @@ extern "C" {
 #define IMMUROK_CMD_KEY_GENERATE   0x67  // Generate keypair (FP gated)
 #define IMMUROK_CMD_KEY_RESULT     0x68  // Read result buffer (chunked)
 #define IMMUROK_CMD_KEY_OTP_GET   0x69  // TOTP compute on-device (FP gated)
+#define IMMUROK_CMD_KEY_INFO       0x6A  // SSH algorithm for logical key index
+#define IMMUROK_CMD_KEY_WRITE_EXT  0x6B  // Stage P-384 / Ed25519 SSH record
+#define IMMUROK_CMD_KEY_GENERATE_EXT 0x6C // Generate P-384 / Ed25519 keypair
+#define IMMUROK_CMD_KEY_SIGN_EXT   0x6D  // P-384 prehash sign / Ed25519 stream start
+#define IMMUROK_CMD_KEY_SIGN_DATA  0x6E  // Ed25519 stream continuation
 
 // Response codes
 #define IMMUROK_RSP_OK              0x00
 #define IMMUROK_RSP_WAIT_FP         0x11
+#define IMMUROK_RSP_STREAM_READY    0x12
 #define IMMUROK_RSP_BUSY            0xFD
 #define IMMUROK_RSP_INVALID_PARAM   0xFE
 #define IMMUROK_RSP_UNKNOWN_CMD     0xFF
